@@ -48,6 +48,38 @@ static float route_length(NavPose start)
     return length;
 }
 
+static void assert_forward_route(NavPose start, NavPoint goal)
+{
+    assert(AmrPlanRoute(&map, &start, goal, true, NULL, 0, &path) == AMR_PLAN_GOAL);
+    assert(AmrPlanClearPrefix(&map, &start, &path, 0, true) == path.count);
+    float previous_y = start.y_m;
+    for (unsigned i = 0; i < path.count; ++i) {
+        assert(path.points[i].y_m >= previous_y - 0.001f);
+        previous_y = path.points[i].y_m;
+    }
+    assert(path.points[path.count - 1u].x_m == goal.x_m && previous_y == goal.y_m);
+}
+
+static void test_corridor_retraces_are_shortened(void)
+{
+    const NavPose start = {0.0f, 0.677f, NAV_INITIAL_YAW_RAD};
+    const NavPoint goal = {1.354f, 2.031f};
+    AmrMapReset(&map);
+    fill(48, 45, 93, 98, -10);
+    fill(73, 58, 73, 68, 12);
+    fill(72, 62, 76, 62, 12);
+    /* Centreline fitting produces a short, avoidable north/south reversal. */
+    assert_forward_route(start, goal);
+
+    AmrMapReset(&map);
+    fill(48, 45, 93, 98, -10);
+    fill(70, 83, 71, 83, 12);
+    fill(72, 67, 72, 76, 12);
+    fill(62, 69, 73, 69, 12);
+    /* The reversal also has a 35 mm lateral step between its legs. */
+    assert_forward_route(start, goal);
+}
+
 static void test_wall_and_return(void)
 {
     AmrMapReset(&map);
@@ -130,7 +162,14 @@ static void test_direct_goal_requires_observed_clear_route(void)
     assert(path.count == 1u && path.points[0].x_m == goal.x_m && path.points[0].y_m == goal.y_m);
     assert(AmrPlanPathClear(&map, &start, &path, 0));
 
+    /* A diagonal may not bypass a remembered directed crossing. */
+    AmrPlanBlockedStep blocked;
+    assert(AmrPlanFirstStep(&start, &path, 0u, &blocked));
+    assert(AmrPlanRouteAvoiding(&map, &start, goal, true, NULL, 0, &blocked, 1, &path) == AMR_PLAN_GOAL);
+    assert(path.count > 1u && AmrPlanPathAvoids(&start, &path, 0u, &blocked, 1u));
+
     /* An occupied cell beside the direct centreline intersects the swept footprint. */
+    path = (NavPath){.count = 1u, .points = {goal}};
     fill(58, 60, 58, 60, 8);
     assert(!AmrPlanPathClear(&map, &start, &path, 0));
     assert(AmrPlanRoute(&map, &start, goal, true, NULL, 0, &path) == AMR_PLAN_GOAL);
@@ -140,12 +179,14 @@ static void test_direct_goal_requires_observed_clear_route(void)
     fill(59, 58, 59, 58, 0);
     assert(AmrMapCell(&map, 59, 58) == AMR_CELL_UNKNOWN);
     assert(AmrPlanRoute(&map, &start, goal, true, NULL, 0, &path) == AMR_PLAN_GOAL);
+    assert(path.count > 1u);
     assert(path.points[path.count - 1u].x_m == goal.x_m && path.points[path.count - 1u].y_m == goal.y_m);
     assert(AmrPlanPathClear(&map, &start, &path, 0));
 
     fill(62, 61, 62, 61, 0);
     assert(AmrMapCell(&map, 62, 61) == AMR_CELL_UNKNOWN);
     assert(AmrPlanRoute(&map, &start, goal, false, NULL, 0, &path) == AMR_PLAN_GOAL);
+    assert(path.count > 1u);
     assert(path.points[path.count - 1u].x_m == goal.x_m && path.points[path.count - 1u].y_m == goal.y_m);
     assert(AmrPlanPathClear(&map, &start, &path, 0));
 
@@ -455,6 +496,48 @@ static void test_replan_keeps_only_the_observed_clear_prefix(void)
     assert(AmrPlanClearPrefix(&map, &start, &route, 0u, false) == 0u);
 }
 
+static void test_live_clearance_replans_around_an_extending_wall(void)
+{
+    AmrMapReset(&map);
+    fill(0, 0, AMR_MAP_SIZE - 1, AMR_MAP_SIZE - 1, -8);
+    const NavPose approaching = {0.702f, 2.186f, 0.515f};
+    const NavPose near_wall = {1.097f, 2.391f, 0.164f};
+    const NavPoint exit = {1.354f, 2.031f};
+    const NavPath shortcut = {.count = 3u, .points = {{1.500f, 2.625f}, {1.500f, 2.031f}, exit}};
+    int x, begin_y, tip_y;
+    assert(AmrMapWorldToCell(1.120f, 1.200f, &x, &begin_y));
+    assert(AmrMapWorldToCell(1.120f, 2.240f, &x, &tip_y));
+    fill(x, begin_y, x, tip_y, 12);
+    fill(x, tip_y + 1, x, tip_y + 1, 0);
+    assert(AmrPlanActiveSegmentClear(&map, &approaching, &shortcut, 0u));
+
+    /* EXP-015: the newly visible wall tip is beside the centreline. */
+    fill(x, tip_y + 1, x, tip_y + 1, 12);
+    assert(AmrPlanOccupiedPrefix(&map, &approaching, &shortcut, 0u) > 0u);
+    assert(AmrPlanOccupiedPrefix(&map, &near_wall, &shortcut, 0u) > 0u);
+    assert(!AmrPlanActiveSegmentClear(&map, &approaching, &shortcut, 0u));
+    assert(!AmrPlanActiveSegmentClear(&map, &near_wall, &shortcut, 0u));
+    assert(!AmrPlanActiveSegmentClear(&map, &approaching, &shortcut, shortcut.count));
+
+    const NavPath split = {.count = 2u, .points = {{0.875f, 2.27f}, {1.500f, 2.625f}}};
+    int first_x, first_y;
+    assert(AmrMapWorldToCell(split.points[0].x_m, split.points[0].y_m, &first_x, &first_y));
+    fill(first_x, first_y, first_x, first_y, 0);
+    assert(AmrPlanActiveSegmentClear(&map, &approaching, &split, 0u));
+    assert(AmrPlanClearPrefix(&map, &approaching, &split, 0u, false) == 1u);
+    assert(AmrPlanClearPrefix(&map, &approaching, &split, 0u, true) == 0u);
+    assert(!AmrPlanActiveSegmentClear(&map, &approaching, &split, 1u));
+    fill(first_x, first_y, first_x, first_y, -8);
+
+    AmrPlanBlockedStep blocked;
+    assert(AmrPlanFirstStep(&approaching, &shortcut, 0u, &blocked));
+    assert(AmrPlanRouteAvoiding(&map, &approaching, exit, true, NULL, 0u, &blocked, 1u, &path) == AMR_PLAN_GOAL);
+    assert(AmrPlanPathClear(&map, &approaching, &path, 0u));
+    assert(AmrPlanPathAvoids(&approaching, &path, 0u, &blocked, 1u));
+    assert(path.points[path.count - 1u].x_m == exit.x_m);
+    assert(path.points[path.count - 1u].y_m == exit.y_m);
+}
+
 static void test_corridor_stays_centred_and_orthogonal(void)
 {
     AmrMapReset(&map);
@@ -502,6 +585,8 @@ static void test_corridor_replan_joins_forward_without_a_pivot(void)
 
 int main(void)
 {
+    test_live_clearance_replans_around_an_extending_wall();
+    test_corridor_retraces_are_shortened();
     test_wall_and_return();
     test_frontier_and_rejection();
     test_exact_endpoint();

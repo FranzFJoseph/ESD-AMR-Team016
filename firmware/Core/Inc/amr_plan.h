@@ -41,9 +41,34 @@ bool AmrPlanPathAvoids(const NavPose *pose, const NavPath *path, uint16_t waypoi
  * With require_observed, all centreline cells must also be observed free. */
 uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
                             uint16_t waypoint_index, bool require_observed);
+/* Recheck the swept footprint from the live pose to the current waypoint. */
+bool AmrPlanActiveSegmentClear(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                               uint16_t waypoint_index);
 /* Check every remaining segment against occupied cells. */
 bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
                       const NavPath *path, uint16_t waypoint_index);
+/* Body clearance for an in-place pivot and a stop-and-departure manoeuvre.
+ * The allowance covers uncertainty in where the axle stops. */
+bool AmrPlanSpinClear(const AmrMap *map, NavPoint point, float allowance_m);
+typedef struct {
+    NavPose pose;
+    uint32_t scan, tick;
+    uint16_t cells[12];
+    uint8_t count, consecutive;
+} AmrTurnProof;
+/* Call only on distinct, accepted stationary sweeps after the drive has settled. */
+bool AmrPlanRecheckTurn(AmrMap *map, const NavPose *pose, uint32_t now, AmrTurnProof *proof);
+bool AmrPlanLiveTurnSafe(const AmrMap *map, uint32_t now);
+bool AmrPlanProofStillClear(const AmrMap *map, const NavPose *pose, uint32_t now,
+                            const AmrTurnProof *proof);
+bool AmrPlanMotionClear(const AmrMap *map, const NavPose *pose, NavMotion motion);
+const char *AmrPlanStartRejection(const AmrMap *map, const NavLidarStatus *scan,
+                                   const NavPose *pose, const NavPath *path, float track_m);
+bool AmrPlanManeuverClear(const AmrMap *map, const NavPose *pose, NavPoint goal, float allowance_m);
+/* A bounded straight retreat can clear an existing front overlap. It may
+ * enter only a rear sweep with no occupied cells. Admission requires the
+ * end pose to recover ordinary planning clearance. */
+bool AmrPlanReverseClear(const AmrMap *map, const NavPose *pose, float distance_m, bool require_escape);
 /* Cells the polyline actually enters. Near a wall is not a block. */
 uint16_t AmrPlanOccupiedPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
                                uint16_t waypoint_index);

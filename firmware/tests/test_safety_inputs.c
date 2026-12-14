@@ -27,22 +27,23 @@ static void test_imu_requires_stable_recovery(void)
 }
 
 enum { FRONT_CENTRE_ONLY = 2u, FRONT_COMPLETE = 7u };
+static const uint16_t drive_log_front_q6 = 173u * 64u;
 
-static void observe_sweep(NavLidarGuard *guard, unsigned front_bins, uint32_t start)
+static void observe_sweep(NavLidarGuard *guard, unsigned front_bins, uint32_t start, uint16_t front_q6)
 {
     for (unsigned sector = 0u; sector < 24u; ++sector) {
         const unsigned front_bit = sector == 23u ? 1u : sector == 0u ? 2u : sector == 1u ? 4u : 0u;
         const uint8_t quality = front_bit == 0u || (front_bins & front_bit) != 0u ? 10u : 0u;
-        const uint16_t angle = (PART2_LIDAR_FRONT_Q6 + sector * 15u * 64u) % (360u * 64u);
+        const uint16_t angle = (front_q6 + sector * 15u * 64u) % (360u * 64u);
         NavLidarObserve(guard, angle, 1000u, quality, sector == 0u,
-                        start + sector * 4u, PART2_LIDAR_FRONT_Q6);
+                        start + sector * 4u, front_q6);
     }
 }
 
 static void test_lidar_single_obstacle_and_blind_direction(void)
 {
     NavLidarGuard guard = {0};
-    observe_sweep(&guard, FRONT_CENTRE_ONLY, 100u);
+    observe_sweep(&guard, FRONT_CENTRE_ONLY, 100u, PART2_LIDAR_FRONT_Q6);
     NavLidarObserve(&guard, 0u, 0u, 0u, true, 200u, PART2_LIDAR_FRONT_Q6);
     assert(NavLidarFresh(&guard.status, 200u));
     assert(!NavLidarDirectionObserved(&guard.status, NAV_MOTION_FORWARD));
@@ -57,7 +58,7 @@ static void test_lidar_single_obstacle_and_blind_direction(void)
     assert(!NavLidarFresh(&guard.status, 300u));
 
     NavLidarResetSweep(&guard);
-    observe_sweep(&guard, FRONT_COMPLETE, 400u);
+    observe_sweep(&guard, FRONT_COMPLETE, 400u, PART2_LIDAR_FRONT_Q6);
     NavLidarObserve(&guard, 0u, 0u, 0u, true, 500u, PART2_LIDAR_FRONT_Q6);
     assert(NavLidarDirectionObserved(&guard.status, NAV_MOTION_FORWARD));
     assert(NavLidarHazard(&guard.status, NAV_MOTION_FORWARD).distance_mm == 0u);
@@ -94,7 +95,7 @@ static void test_lidar_quality_filter_applies_to_mapping_and_guard(void)
     NavLidarGuard guard = {0};
     const uint16_t front = PART2_LIDAR_FRONT_Q6;
     const uint16_t approaching = 10684u;
-    observe_sweep(&guard, FRONT_COMPLETE & ~FRONT_CENTRE_ONLY, 100u);
+    observe_sweep(&guard, FRONT_COMPLETE & ~FRONT_CENTRE_ONLY, 100u, PART2_LIDAR_FRONT_Q6);
     assert(!NavLidarObserve(&guard, front, 290u, 1u, false, 196u, front));
     assert(!NavLidarObserve(&guard, front, 300u, 2u, false, 197u, front));
     assert(!NavLidarObserve(&guard, front, 40u, 2u, false, 198u, front));
@@ -119,12 +120,12 @@ static void test_forward_bearing_from_drive_log(void)
 {
     NavLidarGuard guard = {0};
     const uint16_t approaching = 10684u; /* 166.94°, observed at 349 mm in the log. */
-    const uint16_t body = NavLidarBodyAngleQ6(approaching, PART2_LIDAR_FRONT_Q6);
+    const uint16_t body = NavLidarBodyAngleQ6(approaching, drive_log_front_q6);
     assert(body < 10u * 64u);
-    NavLidarObserve(&guard, approaching, 349u, 10u, true, 100u, PART2_LIDAR_FRONT_Q6);
+    NavLidarObserve(&guard, approaching, 349u, 10u, true, 100u, drive_log_front_q6);
     assert(NavLidarHazard(&guard.status, NAV_MOTION_FORWARD).distance_mm == 349u);
     assert(NavLidarHazard(&guard.status, NAV_MOTION_REVERSE).distance_mm == 0u);
-    NavLidarObserve(&guard, 12973u, 398u, 10u, true, 200u, PART2_LIDAR_FRONT_Q6);
+    NavLidarObserve(&guard, 12973u, 398u, 10u, true, 200u, drive_log_front_q6);
     assert(guard.sweep.hazards[LIDAR_FRONT].distance_mm == 398u);
     assert(guard.sweep.hazards[LIDAR_NEAR].distance_mm == 0u);
     assert(NavBodyClearanceRadiusMm() == 189u);
@@ -133,9 +134,9 @@ static void test_forward_bearing_from_drive_log(void)
 static void test_return_with_front_obstacle(void)
 {
     NavLidarGuard guard = {0};
-    observe_sweep(&guard, FRONT_COMPLETE, 100u);
-    NavLidarObserve(&guard, 12902u, 398u, 10u, false, 195u, PART2_LIDAR_FRONT_Q6);
-    NavLidarObserve(&guard, 0u, 0u, 0u, true, 200u, PART2_LIDAR_FRONT_Q6);
+    observe_sweep(&guard, FRONT_COMPLETE, 100u, drive_log_front_q6);
+    NavLidarObserve(&guard, 12902u, 398u, 10u, false, 195u, drive_log_front_q6);
+    NavLidarObserve(&guard, 0u, 0u, 0u, true, 200u, drive_log_front_q6);
     assert(NavLidarHazard(&guard.status, NAV_MOTION_FORWARD).distance_mm == 398u);
 
     /* Reproduce the reported stopped pose and return target. */
@@ -172,6 +173,18 @@ static void test_maze_origin_commands(void)
     assert(!ParseVehicleCommand("ORIGIN 0 1 90 0", &cmd));
     assert(ParseVehicleCommand("EXIT 1.4 2.1", &cmd));
     assert(cmd.kind == 'X' && cmd.a == 1400 && cmd.b == 2100);
+}
+
+static void test_oled_write_command(void)
+{
+    Cmd_t cmd;
+    assert(ParseVehicleCommand("OLED 0", &cmd) && cmd.kind == 'O' && cmd.a == 0);
+    assert(ParseVehicleCommand("OLED\t1  ", &cmd) && cmd.kind == 'O' && cmd.a == 1);
+    assert(!ParseVehicleCommand("OLED1", &cmd));
+    assert(!ParseVehicleCommand("OLED", &cmd));
+    assert(!ParseVehicleCommand("OLED -1", &cmd));
+    assert(!ParseVehicleCommand("OLED 2", &cmd));
+    assert(!ParseVehicleCommand("OLED 1 0", &cmd));
 }
 
 static void test_maze_pose_alignment(void)
@@ -269,8 +282,94 @@ static void test_corner_tracking_and_half_turn(void)
     assert(!"corner route did not complete");
 }
 
+static void test_pwm_soft_start_and_restart(void)
+{
+    const float dt = 0.010f;
+    const float maximum_step = AMR_PWM_RISE_PER_S * dt;
+    const float target = AMR_WHEEL_LIMIT_MPS;
+    NavPid motor = {0}, cruise_reference = {0};
+    float reference_duty = 0.0f;
+    int16_t pwm = 0;
+    for (unsigned cycle = 0u; cycle < 100u; ++cycle) {
+        const float duty = NavMotorStep(&motor, target, 0.0f, dt, pwm * 0.001f);
+        const int16_t next = (int16_t)(duty * 1000.0f);
+        assert(next >= pwm && (float)(next - pwm) <= maximum_step * 1000.0f + 0.01f);
+        if (cycle == 0u) assert(next > 0 && duty <= maximum_step);
+        if (cycle < 20u) assert(motor.integral == 0.0f);
+        pwm = next;
+        reference_duty = NavMotorStep(&cruise_reference, target, 0.0f, dt, 1.0f);
+    }
+    assert(pwm > 900 && fabsf(pwm * 0.001f - reference_duty) < 0.001f);
+    assert(NavMotorStep(&motor, 0.0f, 0.0f, dt, pwm * 0.001f) == 0.0f);
+    assert(!motor.initialized);
+    assert(fabsf(NavMotorStep(&motor, target, 0.0f, dt, 0.0f) - maximum_step) < 1e-6f);
+
+    assert(NavMotorStep(&motor, -AMR_REVERSE_SPEED_MPS, 0.0f, dt, 0.6f) == 0.0f);
+    assert(fabsf(NavMotorStep(&motor, -AMR_REVERSE_SPEED_MPS, 0.0f, dt, 0.0f) + maximum_step) < 1e-6f);
+    assert(NavMotorStep(&motor, target, 0.0f, 0.0f, 0.6f) == 0.0f);
+    assert(fabsf(NavMotorStep(&motor, target, 0.0f, 0.020f, 0.0f) - 2.0f * maximum_step) < 1e-6f);
+
+    NavResetPid(&motor);
+    const float cruise = 1.8f * target + 0.08f;
+    assert(fabsf(NavMotorStep(&motor, target, target, dt, cruise) - cruise) < 1e-6f);
+    assert(fabsf(NavMotorStep(&motor, target, target, dt, 1.0f) - cruise) < 1e-6f);
+}
+
+static void test_auto_pots(void)
+{
+    const uint16_t straight_mv[] = {1,315,635}, turn_mv[] = {0,1650,3300};
+    const unsigned speeds[] = {120,210,300}, rates[] = {60,73,85};
+    const NavPose start = {0};
+    /* Every integer speed must be reachable on this car, with no wrap at
+     * the ends and no change to the original OT2 calibration. */
+    unsigned previous = 120u;
+    for (unsigned mv=0; mv<=3300u; ++mv) {
+        const NavSpeedLimits sample = NavSpeedFromPots((uint16_t)mv,(uint16_t)mv);
+        assert(sample.straight_mm_s >= previous && sample.straight_mm_s <= previous+1u);
+        assert(sample.straight_mm_s <= 300u);
+        if (mv <= 5u) assert(sample.straight_mm_s == 120u);
+        if (mv >= 625u) assert(sample.straight_mm_s == 300u);
+        assert(sample.pivot_deg_s == 60u + (25u * mv + 1650u) / 3300u);
+        previous = sample.straight_mm_s;
+    }
+    assert(NavSpeedFromPots(212,633).straight_mm_s == 180u);
+    assert(NavSpeedFromPots(281,633).straight_mm_s == 200u);
+    assert(NavSpeedFromPots(349,633).straight_mm_s == 220u);
+    assert(NavSpeedFromPots(453,633).straight_mm_s == 250u);
+    assert(NavSpeedFromPots(635,633).pivot_deg_s == 65u);
+    assert(NavSpeedFromPots(3301,633).straight_mm_s == 120u);
+    puts("PASS 3301 mV values, 120..300 mm/s reachable, OT2 identical to EXP-033");
+    for (int i=0;i<3;++i) for (int j=0;j<3;++j) {
+        const NavSpeedLimits limits = NavSpeedFromPots(straight_mv[i],turn_mv[j]);
+        assert(limits.straight_mm_s == speeds[i] && limits.pivot_deg_s == rates[j]);
+        NavTracker tracker = {0};
+        float l, r;
+        NavPath path = {.count=1,.points={{1,0}}};
+        assert(NavTrackDrive(&tracker,&path,&start,.171f,.01f,&limits,&l,&r)==NAV_TRACK_RUNNING);
+        assert(fabsf(l-speeds[i]*.001f)<1e-6f && fabsf(r-l)<1e-6f);
+        path.points[0]=(NavPoint){0,1};
+        NavResetTracker(&tracker);
+        assert(NavTrackDrive(&tracker,&path,&start,.171f,.01f,&limits,&l,&r)==NAV_TRACK_RUNNING);
+        assert(l<0 && fabsf(l+r)<1e-6f && fabsf((r-l)*57.2957795f/.171f-rates[j])<.001f);
+        NavResetTracker(&tracker);
+        path.points[0]=(NavPoint){.15f,0};
+        assert(NavTrackDrive(&tracker,&path,&start,.171f,.01f,&limits,&l,&r)==NAV_TRACK_RUNNING);
+        assert(l<=.25001f && r<=.25001f);
+        path.points[0]=(NavPoint){.045f,0};
+        assert(NavTrackDrive(&tracker,&path,&start,.171f,.01f,&limits,&l,&r)==NAV_TRACK_RUNNING);
+        assert(l<.110f && l>0 && r==l);
+        path.points[0]=(NavPoint){.03f,0};
+        assert(NavTrackDrive(&tracker,&path,&start,.171f,.01f,&limits,&l,&r)==NAV_TRACK_ARRIVED);
+        assert(l==0 && r==0);
+    }
+    assert(NavSpeedFromPots(UINT16_MAX,UINT16_MAX).straight_mm_s==120u);
+    assert(NavSpeedFromPots(UINT16_MAX,UINT16_MAX).pivot_deg_s==60u);
+    puts("PASS 9 independent OT1/OT2 settings, end braking, invalid inputs");
+}
+
 int main(void)
 {
+    test_auto_pots();
     test_lidar_range_bias();
     test_side_wall_bin_keeps_centre_ray();
     test_imu_requires_stable_recovery();
@@ -281,7 +380,10 @@ int main(void)
     test_forward_bearing_from_drive_log();
     test_return_with_front_obstacle();
     test_maze_origin_commands();
+    test_oled_write_command();
     test_maze_pose_alignment();
     test_corner_tracking_and_half_turn();
+    test_pwm_soft_start_and_restart();
+    puts("PWM ramp, zero and reversal, integrator limiting, and steady cruise checks passed");
     puts("IMU, LiDAR guards, nose-forward return, maze origin command and pose alignment checks passed");
 }

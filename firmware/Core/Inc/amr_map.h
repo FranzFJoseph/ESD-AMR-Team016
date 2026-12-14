@@ -36,10 +36,15 @@ typedef struct {
     float icp_translation_m;
     float icp_rotation_rad;
     float icp_residual_m;
-    bool heading_anchored; /* ICP solves translation only after ORIGIN. */
+    bool heading_anchored; /* Translation on straight runs, yaw only on corroborated pivots. */
     /* Scratch buffers and the previous scan are local to the map owner task. */
     uint8_t free_mask[AMR_MAP_MASK_BYTES];
+    uint8_t near_hit_free_mask[AMR_MAP_MASK_BYTES];
     uint8_t hit_mask[AMR_MAP_MASK_BYTES];
+    uint8_t maze_wall_mask[AMR_MAP_MASK_BYTES];
+    /* Shortest accepted return in each bin, separate from centre-ray mapping. */
+    AmrScan turn_scan;
+    uint32_t turn_tick;
     AmrIcpPoint reference[AMR_ICP_POINTS];
     uint8_t reference_count;
     NavPose reference_pose;
@@ -54,6 +59,11 @@ void AmrMapReset(AmrMap *map);
  * scans still update the map and the reference, but do not move the pose. */
 bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
                   float x_travel_m, float y_travel_m, float yaw_travel_rad);
+
+/* Commit the very same midpoint pose used for scan integration. Travel and
+ * midpoint are in raw odometry coordinates. A rejected scan changes no transform. */
+bool AmrMapUpdateOdom(AmrMap *map, const AmrScan *scan, NavPose odom, NavTransform *transform,
+                      bool moving, float dx, float dy, float turn);
 
 bool AmrMapWorldToCell(float x_m, float y_m, int *x, int *y);
 NavPoint AmrMapCellCenter(int x, int y);

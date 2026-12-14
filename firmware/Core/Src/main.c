@@ -1,4 +1,4 @@
-/* USER CODE BEGIN Header */
+﻿/* USER CODE BEGIN Header */
 /**
   ******************************************************************************
   * @file    main.c
@@ -20,6 +20,7 @@
 
 #include "main.h"
 #include "oled_font.h"
+#include "amr_oled.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@
 #include "imu_heading.h"
 #include "amr_config.h"
 #include "amr_map.h"
+#include "amr_maze.h"
 #include "amr_plan.h"
 
 /* ------------------------------------------------------------------ handles */
@@ -48,7 +50,6 @@ DMA_HandleTypeDef  hdma_uart4_tx;
 #define IMU_ADDR7        0x68u
 #define IMU_ADDR         (IMU_ADDR7 << 1)
 #define OLED_ADDR        (0x3C << 1)
-#define OLED_COL_OFFSET  2u
 #define TELEM_BAUD       921600u
 #ifndef PART2_ENABLE_MOTORS
 #define PART2_ENABLE_MOTORS 0
@@ -96,10 +97,16 @@ static volatile uint32_t lidar_restarts = 0;
 static volatile uint32_t lidar_last_uart_error = 0;
 static volatile uint8_t lidar_receiving = 0;
 
-static uint8_t  oled_ok  = 0;
 static uint8_t  imu_ok   = 0;
-static uint8_t  oled_fb[1024];
-static uint8_t  oled_line[129];
+static AmrOled oled;
+static int8_t oled_write_request = -1;
+/* Restored 2026-12-11: K2 free exploration. The OLED carrier key starts the
+ * depth-first walk with no exit cell; the flag ends it when the maze is done. */
+static volatile bool explore_active;
+static void key2_log(const char *what, int level);
+static AmrI2cResult imu_result;
+static uint32_t imu_i2c_errors[AMR_I2C_RESULT_COUNT], imu_sample_gap_max;
+static volatile uint32_t imu_cycle_us;
 
 static uint8_t  i2c_found[8];
 static uint8_t  i2c_count = 0;
@@ -122,30 +129,33 @@ static void i2c_bus_recover(void);
 static HAL_StatusTypeDef imu_read(uint8_t reg, uint8_t *buf, uint16_t n);
 static bool imu_configure(void);
 
-static void oled_cmd(uint8_t c);
-static void oled_init(void);
-static void oled_clear(void);
-static void oled_flush(void);
-static void oled_char(uint8_t cx, uint8_t line, char c);
-static void oled_str(uint8_t cx, uint8_t line, const char *s);
-
 /* --------------------------------------------------------- RTOS objects ---- */
 osMessageQueueId_t Q_Lidar;      /* DMA 半缓冲描述符 */
 osMessageQueueId_t Q_Cmd;        /* 蓝牙指令 (x,y)/STOP */
 osMessageQueueId_t Q_Path;       /* 路径点 */
 osSemaphoreId_t    Sem_IMU;      /* TIM2 10 ms -> IMU 任务 */
-osMutexId_t        Mtx_I2C;      /* MPU + OLED 共用 I2C1 */
 
 typedef struct { uint32_t sequence; uint32_t tick; uint8_t half; } LidarChunk_t;
+#define PATH_EXIT_RETREAT 'U' /* Internal guarded retreat, never a BLE motion command. */
+typedef struct {
+    AmrTurnProof proof;
+    uint32_t last_rear_tick;
+    unsigned attempts;
+    bool corrected, backing, used;
+} TurnRecovery;
+/* Count accepted, stationary sweeps only. EXP-034 recovered at sweep 187. */
+enum { TURN_TRY_RETREAT = 6u, TURN_WAIT_LIMIT = 220u };
 typedef struct {
     Cmd_t command;
     NavPath path;
+    NavPose reverse_origin;
     uint32_t sequence, origin_revision;
     uint32_t trims_sequence;
     uint8_t fault;
+    bool verified_turn;
 } PathMessage;
 typedef struct {
-    AmrScan scan;
+    AmrScan scan, nearest;
     NavPose odom;
     float x_travel, y_travel, yaw_travel;
     uint32_t tick;
@@ -164,6 +174,12 @@ typedef struct {
     int16_t home_x_mm, home_y_mm;
     bool home_set;
 } AmrStatus;
+typedef struct {
+    uint32_t run, board_ms, scans;
+    AmrMazeSelection selection;
+    const char *reason;
+} PlanDiagnostic;
+enum { PLAN_DIAGNOSTIC_SLOTS = 8u, PLAN_WAIT_LOG_MS = 500u };
 typedef struct { uint32_t count, last, period, max; } TaskTiming;
 enum { TIME_IMU, TIME_LIDAR, TIME_RX, TIME_PLAN, TIME_POSE,
        TIME_TRACK, TIME_MOTOR, TIME_OLED, TIME_TX, TIMING_COUNT };
@@ -189,8 +205,8 @@ typedef struct {
     bool braking;
 } ControlReport;
 static TaskTiming timings[TIMING_COUNT];
-static volatile uint32_t cmd_drop, path_drop, imu_sem_full, imu_errors, i2c_wait_max, rx_drop;
-static volatile uint32_t imu_bus_recoveries, imu_mutex_misses;
+static volatile uint32_t cmd_drop, path_drop, imu_sem_full, imu_errors, rx_drop;
+static volatile uint32_t imu_bus_recoveries;
 static ImuSampleRun imu_samples;
 static volatile float imu_yaw = NAV_INITIAL_YAW_RAD;
 static volatile float imu_bias_dps;
@@ -198,11 +214,15 @@ static volatile bool imu_calibrated;
 static volatile uint32_t newest_command;
 static NavPose raw_pose = { .yaw_rad = NAV_INITIAL_YAW_RAD };
 static NavTransform map_transform;
+static uint32_t pivot_fixes;
+static float pivot_yaw_sum;
 static MazeOrigin maze_origin;
 static AmrMap occupancy;
 static ScanMessage latest_scan;
 static bool scan_pending;
 static AmrStatus amr_status;
+static PlanDiagnostic plan_log[PLAN_DIAGNOSTIC_SLOTS];
+static unsigned plan_log_read, plan_log_write;
 static uint8_t grid_row[AMR_MAP_SIZE];
 static uint8_t grid_row_number;
 static uint32_t grid_version, grid_consumed, path_version;
@@ -233,6 +253,9 @@ static volatile uint32_t s_map_pkts;      /* 已发出的点云包数 */
 
 static osThreadId_t hTaskIMU, hTaskLidar, hTaskCtrl, hTaskUI;
 static osThreadId_t hTaskRx, hTaskPlan, hTaskTx;
+#define OVERFLOW_MAGIC 0xA632DE00u
+static volatile uint32_t overflow_marker __attribute__((section(".noinit")));
+static unsigned boot_flags, previous_overflow;
 
 static void Task_IMU(void *arg);
 static void Task_Lidar(void *arg);
@@ -247,70 +270,17 @@ static void motor_set(int16_t l, int16_t r);
 static void motor_brake(void);
 
 /* ================================================================ SSD1306 ==*/
-static void oled_cmd(uint8_t c)
+static void oled_render_page(uint8_t row, const char *text)
 {
-    uint8_t b[2];
-    b[0] = 0x00;          /* control byte: command stream */
-    b[1] = c;
-    HAL_I2C_Master_Transmit(&hi2c1, OLED_ADDR, b, 2, 20);
-}
-
-static void oled_init(void)
-{
-    static const uint8_t seq[] = {
-        0xAE,             /* display off            */
-        0xD5, 0x80,       /* clock divide           */
-        0xA8, 0x3F,       /* multiplex 1/64         */
-        0xD3, 0x00,       /* display offset         */
-        0x40,             /* start line 0           */
-        0x8D, 0x14,       /* charge pump on         */
-        0x20, 0x02,       /* addressing: page mode (SSD1306 + SH1106) */
-        0xA1,             /* segment remap          */
-        0xC8,             /* COM scan dec           */
-        0xDA, 0x12,       /* COM pins               */
-        0x81, 0xCF,       /* contrast               */
-        0xD9, 0xF1,       /* pre-charge             */
-        0xDB, 0x40,       /* VCOMH                  */
-        0xA4,             /* display follows RAM    */
-        0xA6,             /* normal (not inverted)  */
-        0x2E,             /* no scroll              */
-        0xAF              /* display on             */
-    };
-    for (uint32_t i = 0; i < sizeof(seq); i++)
-        oled_cmd(seq[i]);
-}
-
-static void oled_clear(void)
-{
-    memset(oled_fb, 0, sizeof(oled_fb));
-}
-
-static void oled_flush(void)
-{
-    oled_line[0] = 0x40;              /* control byte: data stream */
-    for (uint8_t page = 0; page < 8u; page++) {
-        oled_cmd((uint8_t)(0xB0u | page));
-        /* SH1106 显存 132 列、可视区从第 2 列开始；SSD1306 会整体右移 2 px。
-           用偏移 2 可以让两种控制器都显示正常（这也是市面上 0.96" 模块的通用写法）。 */
-        oled_cmd((uint8_t)(0x00u | (OLED_COL_OFFSET & 0x0Fu)));
-        oled_cmd((uint8_t)(0x10u | ((OLED_COL_OFFSET >> 4) & 0x0Fu)));
-        memcpy(&oled_line[1], &oled_fb[page * 128u], 128u);
-        HAL_I2C_Master_Transmit(&hi2c1, OLED_ADDR, oled_line, 129, 40);
+    uint8_t page[AMR_OLED_COLUMNS] = {0};
+    for (unsigned col = 0; col < AMR_OLED_COLUMNS / 6u && *text; ++col) {
+        const unsigned char c = (unsigned char)*text++;
+        const unsigned glyph = (c >= 32u && c <= 126u ? c : '?') - 32u;
+        memcpy(page + col * 6u, font6x8[glyph], 6u);
     }
-}
-
-static void oled_char(uint8_t cx, uint8_t line, char c)
-{
-    if (cx > 20u || line > 7u) return;
-    if (c < 32 || c > 126) c = '?';
-    const uint8_t *g = font6x8[(uint8_t)c - 32u];
-    uint8_t *d = &oled_fb[line * 128u + cx * 6u];
-    for (uint8_t i = 0; i < 6u; i++) d[i] = g[i];
-}
-
-static void oled_str(uint8_t cx, uint8_t line, const char *s)
-{
-    while (*s && cx < 21u) oled_char(cx++, line, *s++);
+    taskENTER_CRITICAL();
+    memcpy(oled.pixels + row * AMR_OLED_COLUMNS, page, sizeof page);
+    taskEXIT_CRITICAL();
 }
 
 /* ==================================================================== ADC ==*/
@@ -321,10 +291,7 @@ static void adc_init(void)
     __HAL_RCC_ADC1_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
 
-    g.Pin  = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2;
-#if AMR_ADC_KEYS
-    g.Pin |= GPIO_PIN_3;
-#endif
+    g.Pin  = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3;
     g.Mode = GPIO_MODE_ANALOG;
     g.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOC, &g);
@@ -357,6 +324,7 @@ static void i2c_scan(void)
 {
     i2c_count = 0;
     for (uint8_t a = 0x08u; a < 0x78u; a++) {
+        if (!AMR_ENABLE_OLED && (a == (OLED_ADDR >> 1) || a == 0x3Du)) continue;
         if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(a << 1), 1, 3) == HAL_OK) {
             if (i2c_count < sizeof(i2c_found)) i2c_found[i2c_count++] = a;
         }
@@ -418,20 +386,31 @@ static HAL_StatusTypeDef i2c_finish_transfer(HAL_StatusTypeDef status)
     return status == HAL_OK && !idle ? HAL_BUSY : status;
 }
 
+static HAL_StatusTypeDef imu_finish(HAL_StatusTypeDef status)
+{
+    const uint32_t error = HAL_I2C_GetError(&hi2c1);
+    if (status == HAL_OK) imu_result = AMR_I2C_OK;
+    else if (status == HAL_BUSY) imu_result = AMR_I2C_BUSY;
+    else if (error & HAL_I2C_ERROR_AF) imu_result = AMR_I2C_NACK;
+    else if (status == HAL_TIMEOUT || (error & HAL_I2C_ERROR_TIMEOUT)) imu_result = AMR_I2C_TIMEOUT;
+    else imu_result = AMR_I2C_OTHER;
+    return status;
+}
+
 /* At 100 kHz a 14-byte burst takes under 2 ms under normal conditions. */
 static HAL_StatusTypeDef imu_read(uint8_t reg, uint8_t *buf, uint16_t n)
 {
-    if (!i2c_wait_bus_idle()) return HAL_BUSY;
+    if (!i2c_wait_bus_idle()) return imu_finish(HAL_BUSY);
     const HAL_StatusTypeDef status = HAL_I2C_Mem_Read(&hi2c1, IMU_ADDR, reg,
                                                      I2C_MEMADD_SIZE_8BIT, buf, n, 8u);
-    return i2c_finish_transfer(status);
+    return imu_finish(i2c_finish_transfer(status));
 }
 
 static bool imu_write(uint8_t reg, uint8_t *buf, uint16_t n)
 {
-    if (!i2c_wait_bus_idle()) return false;
-    return i2c_finish_transfer(HAL_I2C_Mem_Write(&hi2c1, IMU_ADDR, reg, I2C_MEMADD_SIZE_8BIT,
-                                                buf, n, 5u)) == HAL_OK;
+    if (!i2c_wait_bus_idle()) return imu_finish(HAL_BUSY) == HAL_OK;
+    return imu_finish(i2c_finish_transfer(HAL_I2C_Mem_Write(&hi2c1, IMU_ADDR, reg,
+                      I2C_MEMADD_SIZE_8BIT, buf, n, 5u))) == HAL_OK;
 }
 
 static bool imu_configure(void)
@@ -446,6 +425,61 @@ static bool imu_configure(void)
            imu_write(0x19u, settings, sizeof settings) &&
            imu_read(0x19u, verify, sizeof verify) == HAL_OK &&
            memcmp(settings, verify, sizeof settings) == 0;
+}
+
+/* A single absolute deadline covers both OLED messages, including STOP.
+ * HAL's polling transmit has a separate 25 ms BUSY wait, longer than an IMU period. */
+#define OLED_I2C_ERROR_FLAGS (I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO | I2C_SR1_OVR | I2C_SR1_TIMEOUT)
+
+static AmrI2cResult oled_wait_flag(uint32_t flag, uint32_t deadline)
+{
+    while ((int32_t)(microseconds() - deadline) < 0) {
+        const uint32_t status = I2C1->SR1;
+        if (status & I2C_SR1_AF) return AMR_I2C_NACK;
+        if (status & I2C_SR1_TIMEOUT) return AMR_I2C_TIMEOUT;
+        if (status & OLED_I2C_ERROR_FLAGS) return AMR_I2C_OTHER;
+        if (status & flag) return AMR_I2C_OK;
+    }
+    return AMR_I2C_TIMEOUT;
+}
+
+static bool oled_wait_idle(uint32_t deadline)
+{
+    do {
+        if ((int32_t)(microseconds() - deadline) >= 0) return false;
+    } while ((I2C1->SR2 & I2C_SR2_BUSY) || (I2C1->CR1 & (I2C_CR1_STOP | I2C_CR1_START)));
+    return true;
+}
+
+static AmrI2cResult oled_write(const uint8_t *bytes, uint8_t size, uint32_t deadline)
+{
+    if ((int32_t)(microseconds() - deadline) >= 0) return AMR_I2C_TIMEOUT;
+    if (!oled_wait_idle(deadline)) return AMR_I2C_BUSY;
+    SET_BIT(I2C1->CR1, I2C_CR1_START);
+    AmrI2cResult result = oled_wait_flag(I2C_SR1_SB, deadline);
+    if (result == AMR_I2C_OK) {
+        I2C1->DR = OLED_ADDR;
+        result = oled_wait_flag(I2C_SR1_ADDR, deadline);
+    }
+    if (result == AMR_I2C_OK) {
+        (void)I2C1->SR2; /* SR1 then SR2 clears ADDR before writing data. */
+        for (uint8_t i = 0; i < size && result == AMR_I2C_OK; ++i) {
+            result = oled_wait_flag(I2C_SR1_TXE, deadline);
+            if (result == AMR_I2C_OK) I2C1->DR = bytes[i];
+        }
+        if (result == AMR_I2C_OK) result = oled_wait_flag(I2C_SR1_BTF, deadline);
+    }
+    if (I2C1->SR2 & I2C_SR2_MSL) MODIFY_REG(I2C1->CR1, I2C_CR1_START, I2C_CR1_STOP);
+    else CLEAR_BIT(I2C1->CR1, I2C_CR1_START);
+    __HAL_I2C_CLEAR_FLAG(&hi2c1, OLED_I2C_ERROR_FLAGS);
+    if (!oled_wait_idle(deadline)) return result == AMR_I2C_OK ? AMR_I2C_TIMEOUT : result;
+
+    /* Standard-mode bus-free time between this STOP and the next START. */
+    const uint32_t free_since = microseconds();
+    while (microseconds() - free_since < 5u) {
+        if ((int32_t)(microseconds() - deadline) >= 0) return AMR_I2C_TIMEOUT;
+    }
+    return result;
 }
 
 /* =============================================================== UART4 ==== */
@@ -536,7 +570,7 @@ static void tim2_init_10ms(void)
     RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
 
     TIM2->PSC = 84u - 1u;
-    TIM2->ARR = 10000u - 1u;
+    TIM2->ARR = AMR_IMU_PERIOD_US - 1u;
     TIM2->CNT = 0u;
     TIM2->EGR = TIM_EGR_UG;
     TIM2->SR  = 0u;
@@ -553,6 +587,7 @@ void TIM2_IRQHandler(void)
 {
     if (TIM2->SR & TIM_SR_UIF) {
         TIM2->SR = ~TIM_SR_UIF;
+        imu_cycle_us = microseconds() - TIM2->CNT;
         if (osSemaphoreRelease(Sem_IMU) != osOK) ++imu_sem_full;
     }
 }
@@ -563,6 +598,18 @@ static void init_left_encoder(void);
 static void init_right_encoder(void);
 static int16_t left_encoder_count(void);
 static int16_t right_encoder_count(void);
+static bool mission_active(uint8_t state);
+
+/* Read the controller snapshot and both command queues in one critical section. */
+static bool oled_standby(void)
+{
+    return !mission_active(amr_status.state) &&
+           (nav_report.state == NAV_IDLE || nav_report.state == NAV_STOPPED ||
+            nav_report.state == NAV_DONE) && nav_report.command.id == newest_command &&
+           nav_report.pwm_l == 0 && nav_report.pwm_r == 0 && !control_report.braking &&
+           abs(control_report.actual_l) <= 15 && abs(control_report.actual_r) <= 15 &&
+           osMessageQueueGetCount(Q_Cmd) == 0u && osMessageQueueGetCount(Q_Path) == 0u;
+}
 
 static const osThreadAttr_t attrIMU = {
     .name = "IMU", .stack_size = 1536u, .priority = osPriorityHigh1 };
@@ -575,7 +622,7 @@ static const osThreadAttr_t attrUI = {
 static const osThreadAttr_t attrRx = {
     .name = "BLE_RX", .stack_size = 1536u, .priority = osPriorityHigh3 };
 static const osThreadAttr_t attrPlan = {
-    .name = "SLAM_PLAN", .stack_size = 4096u, .priority = osPriorityNormal1 };
+    .name = "SLAM_PLAN", .stack_size = 8192u, .priority = osPriorityNormal1 };
 static const osThreadAttr_t attrTx = {
     .name = "BLE_TX", .stack_size = 3072u, .priority = osPriorityBelowNormal1 };
 
@@ -660,32 +707,37 @@ static void Task_IMU(void *arg)
     uint32_t previous = 0u, next_probe = 0u;
     for (;;) {
         (void)osSemaphoreAcquire(Sem_IMU, osWaitForever);
+        if (AMR_ENABLE_OLED) {
+            /* Only the task that owns I2C1 can commit a change, between transfers. */
+            taskENTER_CRITICAL();
+            if (oled_write_request >= 0) {
+                (void)AmrOledSetWriting(&oled, oled_write_request != 0, oled_standby(), osKernelGetTickCount());
+                oled_write_request = -1;
+            }
+            taskEXIT_CRITICAL();
+        }
+        const uint32_t cycle = AMR_ENABLE_OLED ? imu_cycle_us : 0u;
         const uint32_t start = timing_begin(TIME_IMU);
-        bool ok = false;
         if (!imu_ok && (int32_t)(start - next_probe) < 0) {
             timing_end(TIME_IMU, start);
+            if (AMR_ENABLE_OLED) AmrOledService(&oled, false, cycle, start, oled_write);
             continue;
         }
-        const bool bus_acquired = osMutexAcquire(Mtx_I2C, 5u) == osOK;
-        if (bus_acquired) {
-            const uint32_t waited = microseconds() - start;
-            if (waited > i2c_wait_max) i2c_wait_max = waited;
-            if (!imu_ok) {
-                /* Retry a stuck shared bus under the same mutex used by OLED. */
-                i2c_bus_recover();
-                ++imu_bus_recoveries;
-                imu_ok = imu_configure();
-                next_probe = start + 500000u;
-            }
-            ok = imu_ok && imu_read(0x3Bu, raw, sizeof raw) == HAL_OK;
-            (void)osMutexRelease(Mtx_I2C);
+        /* sole runtime owner of I2C1, including recovery and display writes */
+        if (!imu_ok) {
+            i2c_bus_recover();
+            ++imu_bus_recoveries;
+            imu_ok = imu_configure();
+            next_probe = start + 500000u;
         }
+        const bool ok = imu_ok && imu_read(0x3Bu, raw, sizeof raw) == HAL_OK;
         if (ok) {
             failed = 0u;
             const uint32_t now = microseconds();
             /* A healthy stream can probe on the next tick if it later fails. */
             next_probe = now;
             const uint32_t dt = now - previous;
+            if (previous != 0u && dt > imu_sample_gap_max) imu_sample_gap_max = dt;
             previous = now;
             const int16_t ax = (int16_t)((raw[0] << 8) | raw[1]);
             const int16_t ay = (int16_t)((raw[2] << 8) | raw[3]);
@@ -730,12 +782,9 @@ static void Task_IMU(void *arg)
             taskENTER_CRITICAL();
             ImuSampleMiss(&imu_samples);
             taskEXIT_CRITICAL();
-            if (!bus_acquired) {
-                ++imu_mutex_misses;
-            } else {
-                ++imu_errors;
-            }
-            if (bus_acquired && imu_ok && ++failed >= 3u) {
+            ++imu_errors;
+            ++imu_i2c_errors[imu_result == AMR_I2C_OK ? AMR_I2C_OTHER : imu_result];
+            if (imu_ok && ++failed >= 3u) {
                 imu_ok = false;
                 failed = 0u;
                 /* Keep the backoff if the last recovery never yielded a sample. */
@@ -748,6 +797,7 @@ static void Task_IMU(void *arg)
             }
         }
         timing_end(TIME_IMU, start);
+        if (AMR_ENABLE_OLED) AmrOledService(&oled, ok, cycle, microseconds(), oled_write);
     }
 }
 /* USART1 RX 使用循环 DMA。输入为空时保持监听，绝不循环发送 STOP/SCAN。 */
@@ -820,7 +870,7 @@ static uint16_t map_bin_delta[MAP_BINS];
 static uint16_t map_latest[MAP_BINS];
 typedef struct { int x_mm, y_mm, th_cdeg; } ScanAnchor;
 static ScanAnchor map_anchor0, map_anchor1;
-static AmrScan slam_bins;
+static AmrScan slam_bins, turn_bins;
 static uint16_t slam_bin_delta[AMR_SCAN_BINS];
 static NavPose sweep_start;
 static uint32_t sweep_origin_revision;
@@ -918,6 +968,7 @@ static void clear_scan_bins(void)
     memset(map_bin, 0, sizeof map_bin);
     memset(map_bin_delta, 0xFF, sizeof map_bin_delta);
     memset(&slam_bins, 0, sizeof slam_bins);
+    memset(&turn_bins, 0, sizeof turn_bins);
     memset(slam_bin_delta, 0xFF, sizeof slam_bin_delta);
 }
 
@@ -950,6 +1001,7 @@ static void publish_lidar_revolution(uint32_t tick)
         lidar_guard.status.scan_tick == tick && fabsf(turn) < 0.27f) {
         taskENTER_CRITICAL();
         latest_scan.scan = slam_bins;
+        latest_scan.nearest = turn_bins;
         latest_scan.odom = (NavPose){ (sweep_start.x_m + end.x_m) * 0.5f,
                                      (sweep_start.y_m + end.y_m) * 0.5f,
                                      sweep_start.yaw_rad + turn * 0.5f };
@@ -1023,10 +1075,19 @@ static void lidar_parse(const uint8_t *p, uint16_t n, uint32_t tick_ms)
                 uint16_t dmm = (uint16_t)(dq2 >> 2);
                 if (dq2 != 0u && dmm == 0u) dmm = 1u;
                 dmm = NavLidarCorrectRange(dmm);
+                const uint16_t guard_mm = dmm;
                 if (dmm > 0u && dmm < AMR_LIDAR_MIN_MAP_MM) dmm = 0u;
                 const bool map_usable = NavLidarObserve(&lidar_guard, ang, dmm, quality, sync == 1u,
                                                         tick_ms, PART2_LIDAR_FRONT_Q6);
                 if (sync == 1u) publish_lidar_revolution(tick_ms);
+                if (quality >= AMR_LIDAR_MIN_QUALITY && dq2 != 0u && guard_mm <= 12000u) {
+                    const unsigned width = NAV_LIDAR_FULL_TURN_Q6 / AMR_SCAN_BINS;
+                    const unsigned angle = NavLidarBodyAngleQ6(ang, PART2_LIDAR_FRONT_Q6);
+                    uint16_t *near = &turn_bins.distance_mm[((angle + width / 2u) / width) % AMR_SCAN_BINS];
+                    /* A sub-minimum return can veto a repair but cannot prove clearance. */
+                    const uint16_t range = guard_mm ? guard_mm : 1u;
+                    if (!*near || range < *near) *near = range;
+                }
                 if (map_usable) {
                     /* A side wall is oblique to most rays in a bin. Keeping the
                      * shortest return and drawing it on the centre ray bows that
@@ -1128,6 +1189,14 @@ static void Task_Lidar(void *arg)
 
 static void submit_command(Cmd_t cmd)
 {
+    if (cmd.kind == 'O') {
+        if (AMR_ENABLE_OLED) {
+            taskENTER_CRITICAL();
+            if (oled_standby()) oled_write_request = (int8_t)cmd.a;
+            taskEXIT_CRITICAL();
+        }
+        return;
+    }
     const bool setting = cmd.kind == 'X' || cmd.kind == 'M' || cmd.kind == 'Z';
     taskENTER_CRITICAL();
     if (!setting) ++newest_command;
@@ -1195,7 +1264,7 @@ static void Task_Rx(void *arg)
 static uint32_t queue_path(PathMessage *path, char kind)
 {
     path->command.kind = kind;
-    if (kind != 'G' && kind != 'P') path->path.count = 0u;
+    if (kind != 'G' && kind != 'P' && kind != PATH_EXIT_RETREAT) path->path.count = 0u;
     path->sequence = ++path_version;
     path->origin_revision = maze_origin.revision;
     if (osMessageQueuePut(Q_Path, path, 0u, 0u) != osOK) {
@@ -1206,7 +1275,18 @@ static uint32_t queue_path(PathMessage *path, char kind)
     return path->sequence;
 }
 
-static bool update_slam(AmrStatus *status)
+static uint32_t queue_retreat(PathMessage *route, const NavPose *odom, const NavPose *start)
+{
+    route->verified_turn = false;
+    route->reverse_origin = *odom;
+    route->path.count = 1u;
+    route->path.points[0] = NavReverseEnd(start);
+    route->command.a = (int16_t)lroundf(1000.f * route->path.points[0].x_m);
+    route->command.b = (int16_t)lroundf(1000.f * route->path.points[0].y_m);
+    return queue_path(route, PATH_EXIT_RETREAT);
+}
+
+static bool update_slam(AmrStatus *status, bool *stationary)
 {
     ScanMessage frame;
     taskENTER_CRITICAL();
@@ -1218,28 +1298,22 @@ static bool update_slam(AmrStatus *status)
     taskEXIT_CRITICAL();
     if (!pending) return false;
 
-    const float align = cosf(map_transform.yaw_rad);
-    const float cross = sinf(map_transform.yaw_rad);
-    const float x_travel = align * frame.x_travel - cross * frame.y_travel;
-    const float y_travel = cross * frame.x_travel + align * frame.y_travel;
-    const NavPose predicted = NavMapPose(frame.odom, map_transform);
-    NavPose matched = predicted;
-    if (!AmrMapUpdate(&occupancy, &frame.scan, &matched, frame.moving,
-                      x_travel, y_travel, frame.yaw_travel)) {
+    occupancy.turn_scan = frame.nearest;
+    occupancy.turn_tick = frame.tick;
+    NavTransform correction = map_transform;
+    if (!AmrMapUpdateOdom(&occupancy, &frame.scan, frame.odom, &correction, frame.moving,
+                          frame.x_travel, frame.y_travel, frame.yaw_travel)) {
         /* A turn often rejects the sweep so the walls stay thin. The lidar
          * is still alive, so this must not look like a lost map. */
         status->scan_tick = frame.tick;
         return false;
     }
-    NavTransform correction = map_transform;
-    if (occupancy.heading_anchored) {
-        correction.x_m += matched.x_m - predicted.x_m;
-        correction.y_m += matched.y_m - predicted.y_m;
-    } else {
-        correction = NavAlignPose(frame.odom, matched);
-    }
     taskENTER_CRITICAL();
     map_transform = correction;
+    if (occupancy.heading_anchored && occupancy.icp_rotation_rad != 0.0f) {
+        ++pivot_fixes;
+        pivot_yaw_sum += occupancy.icp_rotation_rad;
+    }
     taskEXIT_CRITICAL();
     status->scan_tick = frame.tick;
     status->scans = occupancy.scans;
@@ -1247,6 +1321,7 @@ static bool update_slam(AmrStatus *status)
     status->shift_mm = (int16_t)lroundf(1000.0f * occupancy.icp_translation_m);
     status->turn_mdeg = (int16_t)lroundf(57295.7795f * occupancy.icp_rotation_rad);
     status->residual_mm = (int16_t)lroundf(1000.0f * occupancy.icp_residual_m);
+    *stationary = !frame.moving;
     return true;
 }
 
@@ -1270,6 +1345,8 @@ static bool set_maze_origin(Cmd_t cmd, NavPose odom, NavPose anchor)
         if (revision == 0u) revision = 1u;
         maze_origin = (MazeOrigin){revision, cmd.a, cmd.b, cmd.heading_deg};
         map_transform = alignment;
+        pivot_fixes = 0u;
+        pivot_yaw_sum = 0.0f;
         odom_x = 1000.0f * aligned.x_m;
         odom_y = 1000.0f * aligned.y_m;
         odom_th_deg = 57.2957795f * aligned.yaw_rad;
@@ -1300,20 +1377,23 @@ static void remember_blocked_step(AmrPlanBlockedStep *blocked, uint8_t *count,
     blocked[(*count)++] = step;
 }
 
-static bool route_start_observed(const NavLidarStatus *scan, const NavPose *pose, const NavPath *path)
+static const char *route_start_rejection(const NavLidarStatus *scan, const NavPose *pose,
+                                         const NavPath *path)
 {
-    NavTracker tracker = {0};
-    float left, right;
-    const NavTrackStatus result = NavTrackStep(&tracker, path, pose, TRACK_MM * 0.001f,
-                                               0.010f, &left, &right);
-    if (result != NAV_TRACK_RUNNING) return result == NAV_TRACK_ARRIVED;
-#if AMR_ENABLE_LIDAR_ESTOP
-    const NavMotion motion = NavDriveMotion(left, right);
-    return NavLidarHazard(scan, motion).distance_mm == 0u && NavLidarDirectionObserved(scan, motion);
-#else
-    (void)scan;
-    return true;
-#endif
+    return AmrPlanStartRejection(&occupancy, scan, pose, path, TRACK_MM * 0.001f);
+}
+
+/* The planner never waits for telemetry. Preserve pending attempts until sent. */
+static void record_plan_diagnostic(uint32_t run, uint32_t now, uint32_t scans,
+                                    AmrMazeSelection selection, const char *reason)
+{
+    taskENTER_CRITICAL();
+    const unsigned next = (plan_log_write + 1u) % PLAN_DIAGNOSTIC_SLOTS;
+    if (next != plan_log_read) {
+        plan_log[plan_log_write] = (PlanDiagnostic){run, now, scans, selection, reason};
+        plan_log_write = next;
+    }
+    taskEXIT_CRITICAL();
 }
 
 static AmrPlanResult plan_mission_route(const NavPose *pose, NavPoint goal, uint8_t leg,
@@ -1336,17 +1416,27 @@ static void Task_Plan(void *arg)
     PathMessage route = {0};
     AmrPlanResult suspended_plan = AMR_PLAN_NONE;
     NavPoint home = {0}, target = {0};
+    AmrMazeWalls walls = {0};
+    AmrMazeSearch maze = {0};
+    AmrMazeStraight straight = {0};
+    /* Planner-owned encoder history, outside the RTOS stack. Freeze on arrival. */
+    static NavReverseHistory approach;
+    TurnRecovery turn = {0};
+    unsigned retreats = 0u, retreat_scans = 0u;
     NavPoint frontiers[AMR_FRONTIER_MEMORY];
     AmrPlanBlockedStep blocked[AMR_BLOCKED_MEMORY];
     uint8_t next_row = 0u, leg = AMR_IDLE, frontier_count = 0u, blocked_count = 0u;
     uint32_t deadline = osKernelGetTickCount(), stage_start = deadline;
     uint32_t next_plan = deadline, running_sequence = 0u;
     uint32_t replan_since = deadline, settle_until = deadline;
+    uint32_t next_wait_log = deadline;
     bool prefix_only = false;
+    bool imu_rescan_pending = false;
     for (;;) {
         wait_period(&deadline, 25u);
         const uint32_t started = timing_begin(TIME_PLAN);
-        (void)update_slam(&status);
+        bool stationary_sweep = false;
+        const bool painted_sweep = update_slam(&status, &stationary_sweep);
         taskENTER_CRITICAL();
         const NavPose odom_at_plan = raw_pose;
         const NavReport control = nav_report;
@@ -1355,10 +1445,13 @@ static void Task_Plan(void *arg)
         uint32_t command_id = newest_command;
         const bool row_consumed = grid_version == grid_consumed;
         taskEXIT_CRITICAL();
+        if (painted_sweep && occupancy.heading_anchored && control.imu_ready)
+            AmrMazeObserveWalls(&walls, &occupancy);
         NavPose start = NavMapPose(odom_at_plan, map_transform);
         const uint32_t now = osKernelGetTickCount();
         bool ready = control.imu_ready && lidar_receiving && NavLidarFresh(&scan, now) &&
                      status.scans >= 2u && now - status.scan_tick <= AMR_SCAN_STALE_MS;
+
         const bool stopped = !wheel.braking && abs(wheel.actual_l) <= 15 && abs(wheel.actual_r) <= 15;
 
         Cmd_t cmd;
@@ -1377,6 +1470,11 @@ static void Task_Plan(void *arg)
                     continue;
                 }
                 home = (NavPoint){anchor.x_m, anchor.y_m};
+                walls = (AmrMazeWalls){0};
+                maze = (AmrMazeSearch){0};
+                turn = (TurnRecovery){0};
+                approach.count = 0u;
+                retreats = retreat_scans = 0u;
                 status = (AmrStatus){.state = AMR_IDLE, .round_trip = status.round_trip,
                                      .exit_x_mm = status.exit_x_mm, .exit_y_mm = status.exit_y_mm,
                                      .home_x_mm = (int16_t)(cmd.a * AMR_MAZE_CELL_MM),
@@ -1402,16 +1500,30 @@ static void Task_Plan(void *arg)
             }
             if (cmd.id != newest_command) continue;
             command_id = cmd.id;
+            const bool home_at_exit = cmd.kind == 'H' && maze.active &&
+                maze.depth > 1u && maze.stack[maze.depth - 1u] == maze.goal &&
+                (status.state == AMR_AT_EXIT || status.state == AMR_COMPLETE || leg == AMR_RETURN);
             route = (PathMessage){ .command = cmd };
+            turn = (TurnRecovery){0};
             running_sequence = 0u;
             suspended_plan = AMR_PLAN_NONE;
             prefix_only = false;
+            imu_rescan_pending = false;
+            if (!home_at_exit) {
+                maze.active = false;
+                approach.count = 0u;
+                retreats = 0u;
+            }
+            retreat_scans = 0u;
+            straight = (AmrMazeStraight){0};
             status.route = AMR_PLAN_NONE;
             status.reason = AMR_OK;
+            explore_active = false;
             stage_start = next_plan = now;
+            next_wait_log = now;
             frontier_count = blocked_count = 0u;
             status.state = cmd.kind == 'S' ? AMR_STOPPED : AMR_IDLE;
-            if (cmd.kind == 'A' || cmd.kind == 'H' || cmd.kind == 'G') {
+            if (cmd.kind == 'A' || cmd.kind == 'H' || cmd.kind == 'G' || cmd.kind == 'E') {
                 if (cmd.kind == 'H' && !status.home_set) status.reason = AMR_NO_HOME;
                 else if (!ready || origin_rejected) status.reason = AMR_NOT_READY;
                 else if (cmd.kind == 'A' && maze_origin.revision != 0u &&
@@ -1428,12 +1540,38 @@ static void Task_Plan(void *arg)
                         status.home_set = true;
                     }
                     target = (NavPoint){0.001f * status.exit_x_mm, 0.001f * status.exit_y_mm};
+                    if (maze_origin.revision != 0u) (void)AmrMazeStart(&maze, home, target);
+                    maze.round_trip = status.round_trip != 0u;
                     status.state = leg = AMR_OUTBOUND;
                     status.exit_ms = status.return_ms = 0u;
                 } else if (cmd.kind == 'H') {
                     status.state = leg = AMR_RETURN;
                     target = home;
                     status.return_ms = 0u;
+                    if (home_at_exit) {
+                        /* A repeated HOME can arrive during the retreat. Keep the
+                         * original track and budget; wait for a measured stop. */
+                        (void)queue_path(&route, 'I');
+                        status.state = AMR_RECOVERING;
+                        status.reason = AMR_REPLANNING;
+                        AmrMazeBeginRescan(&maze);
+                        settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+                    }
+                } else if (cmd.kind == 'E') {
+                    /* K2: walk the maze with no exit in mind, visit every cell. */
+                    if (!AmrMazeStartExplore(&maze, (NavPoint){start.x_m, start.y_m})) {
+                        status.state = AMR_FAILED;
+                        status.reason = AMR_NOT_READY;
+                        (void)queue_path(&route, 'S');
+                        key2_log("explore", 0);          /* refused, see log */
+                    } else {
+                        explore_active = true;
+                        maze.round_trip = false;
+                        target = (NavPoint){start.x_m, start.y_m};
+                        status.state = leg = AMR_OUTBOUND;
+                        status.exit_ms = status.return_ms = 0u;
+                        key2_log("explore", 1);          /* running */
+                    }
                 } else {
                     status.state = leg = AMR_GOTO;
                     target = (NavPoint){0.001f * cmd.a, 0.001f * cmd.b};
@@ -1444,10 +1582,72 @@ static void Task_Plan(void *arg)
         }
 
         if (mission_active(status.state) && route.command.id == command_id) {
-            /* A corner can go a revolution without a painted scan. That is not
-             * a reason to stop. The route stays until the tracker arrives. */
-            if (!ready && running_sequence != 0u) {
-                /* Keep following the path already sent to the wheels. */
+            /* Freeze the outbound track at the exit for the existing exit
+             * manoeuvre. Elsewhere record both legs, never the retreat itself. */
+            if (!control.imu_ready && status.state != AMR_AT_EXIT &&
+                !(leg == AMR_RETURN && maze.depth && maze.stack[maze.depth-1u] == maze.goal))
+                approach.count = 0u;
+            if (maze.active && status.state != AMR_AT_EXIT && !turn.backing &&
+                (leg == AMR_OUTBOUND || (leg == AMR_RETURN && maze.depth &&
+                 maze.stack[maze.depth-1u] != maze.goal)) &&
+                control.imu_ready && control.command.id == command_id)
+                NavReverseHistoryRecord(&approach, &odom_at_plan);
+            if (maze.active && running_sequence != 0u && control.path_sequence == running_sequence &&
+                route.command.kind == 'P')
+                (void)AmrMazeCommitStraight(&straight, &maze, &walls, control.index);
+            if (running_sequence != 0u && control.path_sequence == running_sequence &&
+                route.command.kind == PATH_EXIT_RETREAT) {
+                /* A retreat is never a DFS arrival. Re-acquire the same parent
+                 * from the measured stop, including after a protective brake. */
+                const float remaining = NavReverseRemaining(&route.reverse_origin, &odom_at_plan);
+                if (control.state != NAV_RUNNING || !ready ||
+                    !AmrPlanReverseClear(&occupancy, &start, fmaxf(0.0f, remaining), false)) {
+                    const bool done = control.state == NAV_DONE;
+                    const char *event = turn.backing ?
+                        (done ? "turn_retreat_done" : "turn_retreat_stopped") :
+                        (done ? "exit_retreat_done" : "exit_retreat_stopped");
+                    record_plan_diagnostic(command_id, now, status.scans, AmrMazeSelectedEdge(&maze, &walls), event);
+                    if (turn.backing) {
+                        turn.backing = false;
+                        approach.count = 0u;
+                    } else if (!done) retreats = AMR_EXIT_MAX_RETREATS;
+                    (void)queue_path(&route, 'I');
+                    running_sequence = 0u;
+                    status.state = AMR_RECOVERING;
+                    status.reason = AMR_REPLANNING;
+                    status.route = AMR_PLAN_NONE;
+                    AmrMazeBeginRescan(&maze);
+                    retreat_scans = 0u;
+                    settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+                }
+            } else if (running_sequence != 0u && control.path_sequence == running_sequence &&
+                maze.active && control.state == NAV_FAULT && control.fault == FAULT_IMU) {
+                /* The controller has stopped. Keep the current DFS step intact. */
+                running_sequence = 0u;
+                status.state = AMR_RECOVERING;
+                status.reason = AMR_REPLANNING;
+                status.route = AMR_PLAN_NONE;
+                imu_rescan_pending = true;
+            } else if (running_sequence != 0u && control.path_sequence == running_sequence &&
+                control.state == NAV_RUNNING && control.index < route.path.count &&
+                ((maze.active && AmrMazeStepHasWall(&maze, &walls)) ||
+                 (route.verified_turn && (control.motion == NAV_MOTION_LEFT || control.motion == NAV_MOTION_RIGHT) &&
+                  (!ready || !AmrPlanLiveTurnSafe(&occupancy,now))) ||
+                 !AmrPlanMotionClear(&occupancy, &start, (NavMotion)control.motion) ||
+                 !AmrPlanActiveSegmentClear(&occupancy, &start, &route.path, control.index))) {
+                /* Brake as soon as the latest map blocks the body's remaining sweep. */
+                if (maze.active) AmrMazeBeginRescan(&maze);
+                else remember_blocked_step(blocked, &blocked_count, &start, &route.path, control.index);
+                PathMessage hold = {.command = route.command};
+                (void)queue_path(&hold, 'I');
+                status.state = AMR_RECOVERING;
+                status.reason = AMR_REPLANNING;
+                status.route = AMR_PLAN_NONE;
+                running_sequence = 0u;
+                replan_since = now;
+                settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+            } else if (!ready && running_sequence != 0u) {
+                /* Keep the checked route through a brief gap between usable scans. */
             } else if (status.state == AMR_AT_EXIT) {
                 if (now - stage_start >= 500u && stopped) {
                     status.state = leg = AMR_RETURN;
@@ -1459,7 +1659,11 @@ static void Task_Plan(void *arg)
                 if (control.state == NAV_DONE) {
                     running_sequence = 0u;
                     next_plan = now + AMR_PLAN_INTERVAL_MS;
-                    if (prefix_only) {
+                    if (maze.active) {
+                        AmrMazeArrive(&maze, &walls);
+                        turn = (TurnRecovery){0};
+                        next_plan = now;
+                    } else if (prefix_only) {
                         status.state = AMR_RECOVERING;
                         status.reason = AMR_REPLANNING;
                         replan_since = now;
@@ -1483,23 +1687,10 @@ static void Task_Plan(void *arg)
                         frontiers[frontier_count++] = route.path.points[route.path.count - 1u];
                     }
                     status.route = AMR_PLAN_NONE;
-                } else if (control.state == NAV_RUNNING && control.index < route.path.count &&
-                           AmrPlanOccupiedPrefix(&occupancy, &start, &route.path, control.index) ==
-                           control.index) {
-                    /* The next step enters a mapped wall. Stop and pick another
-                     * way around it. The mission stays active. */
-                    remember_blocked_step(blocked, &blocked_count, &start, &route.path, control.index);
-                    PathMessage hold = {.command = route.command};
-                    (void)queue_path(&hold, 'I');
-                    status.state = AMR_RECOVERING;
-                    status.reason = AMR_REPLANNING;
-                    status.route = AMR_PLAN_NONE;
-                    running_sequence = 0u;
-                    replan_since = now;
-                    settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
                 } else if (control.state == NAV_LIDAR_STOP &&
                            (control.fault == FAULT_OBSTACLE || control.fault == FAULT_LIDAR_BLIND)) {
-                    remember_blocked_step(blocked, &blocked_count, &start, &route.path, control.index);
+                    if (maze.active) AmrMazeBeginRescan(&maze);
+                    else remember_blocked_step(blocked, &blocked_count, &start, &route.path, control.index);
                     status.state = AMR_RECOVERING;
                     status.reason = AMR_REPLANNING;
                     status.route = AMR_PLAN_NONE;
@@ -1512,20 +1703,174 @@ static void Task_Plan(void *arg)
                     running_sequence = 0u;
                     status.reason = AMR_REPLANNING;
                     status.state = AMR_RECOVERING;
-                    next_plan = now + AMR_PLAN_INTERVAL_MS;
+                    if (maze.active) {
+                        AmrMazeBeginRescan(&maze);
+                        settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+                    } else {
+                        next_plan = now + AMR_PLAN_INTERVAL_MS;
+                    }
+                } else if (maze.active && painted_sweep && control.state == NAV_RUNNING &&
+                           control.index + 1u == route.path.count &&
+                           AmrMazeRefreshStop(&maze, &walls, &occupancy, &start, leg == AMR_RETURN,
+                                              &straight, &route.path)) {
+                    /* Replace the final point while preserving the tracker's progress. */
+                    route.trims_sequence = running_sequence;
+                    running_sequence = queue_path(&route, 'P');
+                    route.trims_sequence = 0u;
+                    if (maze.reserved)
+                        record_plan_diagnostic(command_id,now,status.scans,AmrMazeSelectedEdge(&maze,&walls),
+                                               "paired_route_queued");
                 }
             }
 
             const bool recovering = status.state == AMR_RECOVERING;
+            if (maze.active && recovering) {
+                if (!ready || !stopped || (painted_sweep && !stationary_sweep)) {
+                    turn.proof.consecutive = 0u;
+                    turn.last_rear_tick = 0u;
+                }
+                if (!control.imu_ready) {
+                    imu_rescan_pending = true;
+                } else if (imu_rescan_pending) {
+                    imu_rescan_pending = false;
+                    AmrMazeBeginRescan(&maze);
+                    settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+                }
+            }
             const bool scanned_after_stop = (int32_t)(scan.scan_tick - settle_until) >= 0 &&
                                             (int32_t)(status.scan_tick - settle_until) >= 0;
-            if ((status.reason == AMR_OK || status.reason == AMR_REPLANNING) &&
+            const bool needs_maze_route = maze.active && running_sequence == 0u &&
+                (status.state == leg || recovering) &&
+                (status.reason == AMR_OK || status.reason == AMR_REPLANNING);
+            const bool plan_due = (int32_t)(now - next_plan) >= 0;
+            const bool rescan_ready = !recovering || (stationary_sweep && scanned_after_stop);
+            if (needs_maze_route && ready && stopped && plan_due && rescan_ready) {
+                const bool returning = leg == AMR_RETURN;
+                next_wait_log = now + PLAN_WAIT_LOG_MS;
+                if (AmrMazeAtGoal(&maze, returning)) {
+                    record_plan_diagnostic(command_id, now, status.scans, AmrMazeSelectedEdge(&maze, &walls),
+                                           "goal_reached");
+                    if (returning) status.return_ms = now - stage_start;
+                    else status.exit_ms = now - stage_start;
+                    status.state = !returning && status.round_trip ? AMR_AT_EXIT : AMR_COMPLETE;
+                    stage_start = now;
+                } else if (!AmrMazeSelect(&maze, &walls, &start, returning)) {
+                    record_plan_diagnostic(command_id, now, status.scans, AmrMazeSelectedEdge(&maze, &walls),
+                                           explore_active ? "explore_done" : "no_branch");
+                    if (explore_active) {
+                        /* Nothing left to visit: the exploration is finished. */
+                        status.state = AMR_COMPLETE;
+                        stage_start = now;
+                    } else {
+                        status.reason = AMR_NO_ROUTE;
+                    }
+                } else {
+                    const AmrMazeSelection selection = AmrMazeSelectedEdge(&maze, &walls);
+                    const char *rejection = AmrMazePrepareRoute(&maze, &walls, &occupancy, &start, returning,
+                                                                &straight, &route.path);
+                    if (rejection == NULL) rejection = route_start_rejection(&scan, &start, &route.path);
+                    const bool spin_blocked = recovering && rejection != NULL &&
+                        strcmp(rejection, "start_turn_clearance") == 0;
+                    const bool at_exit = returning && selection.current == maze.goal &&
+                                         maze.step == AMR_MAZE_PARENT;
+                    const bool exit_blocked = spin_blocked && at_exit;
+                    bool back_up = false;
+                    if (spin_blocked) {
+                        turn.corrected = false;
+                        if (AmrPlanRecheckTurn(&occupancy,&start,now,&turn.proof)) {
+                            turn.corrected = true;
+                            rejection = "turn_map_rechecked";
+                            turn.last_rear_tick = 0u;
+                        } else if (!at_exit && turn.attempts + 1u >= TURN_TRY_RETREAT && !turn.used) {
+                            const char *why = AmrMazeTurnRetreat(&maze,&walls,&occupancy,&start,&odom_at_plan,
+                                                                  &approach,&scan,now,&route.path);
+                            if (why) {
+                                turn.last_rear_tick = 0u;
+                                rejection = why;
+                            } else {
+                                back_up = turn.last_rear_tick && scan.scan_tick != turn.last_rear_tick &&
+                                          scan.scan_tick - turn.last_rear_tick <= 200u;
+                                turn.last_rear_tick = scan.scan_tick;
+                                rejection = "turn_verify_retreat";
+                            }
+                        } else if (turn.used) rejection = "turn_retreat_spent";
+                    } else {
+                        turn.proof.consecutive = 0u;
+                        turn.last_rear_tick = 0u;
+                        if (!rejection && turn.corrected &&
+                            !AmrPlanProofStillClear(&occupancy,&start,now,&turn.proof)) {
+                            rejection = "turn_lidar_unverified";
+                        }
+                    }
+                    if (!exit_blocked) retreat_scans = 0u;
+                    const bool clear = rejection == NULL;
+                    /* Count refusals on this step even if a new obstacle
+                     * changes the reason from pivot to corridor clearance. */
+                    if (recovering && !clear) ++turn.attempts;
+                    const AmrMazeRecovery recovery = recovering ?
+                        AmrMazeRescan(&maze, &walls, &occupancy, &start, clear) :
+                        (clear ? AMR_MAZE_RETRY : AMR_MAZE_WAIT);
+                    if (turn.attempts >= TURN_WAIT_LIMIT && !clear && recovery == AMR_MAZE_WAIT) {
+                        status.reason = AMR_RECOVERY_BLOCKED;
+                        rejection = spin_blocked || turn.corrected ? "turn_recovery_limit" : "route_recovery_limit";
+                    } else if (back_up && recovery == AMR_MAZE_WAIT) {
+                        turn.backing = turn.used = true;
+                        running_sequence = queue_retreat(&route,&odom_at_plan,&start);
+                        rejection = "turn_retreat_queued";
+                    } else if (exit_blocked && !turn.corrected) {
+                        rejection = AmrMazeExitRetreat(&maze, &walls, &occupancy, &start, &odom_at_plan,
+                                                       &approach, &scan, now, retreats);
+                        if (rejection != NULL) {
+                            retreat_scans = 0u;
+                        } else if (++retreat_scans < 2u) {
+                            rejection = "exit_verify_retreat";
+                        } else {
+                            ++retreats;
+                            retreat_scans = 0u;
+                            running_sequence = queue_retreat(&route,&odom_at_plan,&start);
+                            rejection = "exit_retreat_queued";
+                        }
+                    } else if (recovery == AMR_MAZE_RETRY) {
+                        status.state = leg;
+                        status.reason = AMR_OK;
+                        status.route = AMR_PLAN_GOAL;
+                        route.command.a = (int16_t)lroundf(1000.0f * target.x_m);
+                        route.command.b = (int16_t)lroundf(1000.0f * target.y_m);
+                        route.verified_turn = turn.corrected;
+                        running_sequence = queue_path(&route, 'P');
+                        rejection = turn.corrected ? "turn_verified_queued" :
+                                    maze.reserved ? "paired_route_queued" : "route_queued";
+                    } else if (recovery == AMR_MAZE_ABANDON || recovery == AMR_MAZE_SKIP_BLOCKED) {
+                        rejection = recovery == AMR_MAZE_ABANDON ? "wall_confirmed" : "edge_blocked_after_rescan";
+                        AmrMazeAbandon(&maze, &start);
+                        turn = (TurnRecovery){0};
+                        status.state = leg;
+                        status.reason = AMR_OK;
+                        next_plan = now;
+                    } else if (!recovering) {
+                        AmrMazeBeginRescan(&maze);
+                        status.state = AMR_RECOVERING;
+                        status.reason = AMR_REPLANNING;
+                        settle_until = now;
+                    }
+                    record_plan_diagnostic(command_id, now, status.scans, selection,
+                                           rejection != NULL ? rejection : "wait_clear_rescan");
+                }
+            } else if (needs_maze_route && (int32_t)(now - next_wait_log) >= 0) {
+                const char *reason = !control.imu_ready ? "wait_imu" :
+                    !lidar_receiving || !NavLidarFresh(&scan, now) ? "wait_lidar" :
+                    !ready ? "wait_map" : !stopped ? "wait_stop" :
+                    !plan_due ? "wait_settle" : "wait_stationary_scan";
+                record_plan_diagnostic(command_id, now, status.scans, AmrMazeSelectedEdge(&maze, &walls), reason);
+                next_wait_log = now + PLAN_WAIT_LOG_MS;
+            }
+            if (!maze.active && (status.reason == AMR_OK || status.reason == AMR_REPLANNING) &&
                 status.state != AMR_AT_EXIT && status.state != AMR_COMPLETE && running_sequence == 0u &&
-                stopped && (!recovering || scanned_after_stop) && (int32_t)(now - next_plan) >= 0) {
+                ready && stopped && (!recovering || scanned_after_stop) && (int32_t)(now - next_plan) >= 0) {
                 AmrPlanResult plan = AMR_PLAN_NONE;
                 if (suspended_plan != AMR_PLAN_NONE &&
                     AmrPlanPathClear(&occupancy, &start, &route.path, 0u) &&
-                    route_start_observed(&scan, &start, &route.path)) {
+                    route_start_rejection(&scan, &start, &route.path) == NULL) {
                     plan = suspended_plan;
                 }
                 suspended_plan = AMR_PLAN_NONE;
@@ -1540,7 +1885,7 @@ static void Task_Plan(void *arg)
                     plan = plan_mission_route(&start, target, leg, frontiers, frontier_count,
                                               NULL, 0u, &route.path);
                 }
-                if (plan != AMR_PLAN_NONE && route_start_observed(&scan, &start, &route.path)) {
+                if (plan != AMR_PLAN_NONE && route_start_rejection(&scan, &start, &route.path) == NULL) {
                     status.state = leg;
                     status.reason = AMR_OK;
                     status.route = plan;
@@ -1674,6 +2019,7 @@ static void Task_Ctrl(void *arg)
     for (;;) {
         wait_period(&tick, 10u);
         const uint32_t now = timing_begin(TIME_POSE);
+        const int16_t applied_l = report.pwm_l, applied_r = report.pwm_r;
         taskENTER_CRITICAL();
         const AmrStatus mission = amr_status;
         taskEXIT_CRITICAL();
@@ -1767,18 +2113,21 @@ static void Task_Ctrl(void *arg)
             published_path = next;
             taskEXIT_CRITICAL();
         }
-        const bool autonomous = active.command.kind == 'P';
+        const bool retreating = active.command.kind == PATH_EXIT_RETREAT;
+        const bool autonomous = active.command.kind == 'P' || retreating;
         float left = 0.0f, right = 0.0f;
         if (report.state == NAV_RUNNING || report.state == NAV_IMU_WAIT) {
             if (!pose_ok || dt > 0.04f || dt < 0.001f) {
                 report.state = NAV_FAULT;
                 report.fault = FAULT_CONTROL;
-            } else if (!autonomous && now - started > 45000000u) {
+            } else if ((retreating && now - started >= AMR_REVERSE_TIMEOUT_US) ||
+                       (!autonomous && now - started > 45000000u)) {
                 report.state = NAV_FAULT;
                 report.fault = FAULT_TIMEOUT;
             } else if (!imu_ready) {
-                report.state = had_imu ? NAV_FAULT : NAV_IMU_WAIT;
-                report.fault = had_imu ? FAULT_IMU : FAULT_NONE;
+                const bool lost_imu = had_imu || autonomous;
+                report.state = lost_imu ? NAV_FAULT : NAV_IMU_WAIT;
+                report.fault = lost_imu ? FAULT_IMU : FAULT_NONE;
             } else {
                 if (!had_imu) {
 #if AMR_ENABLE_ENCODER_STALL_STOP
@@ -1788,9 +2137,30 @@ static void Task_Ctrl(void *arg)
                     had_imu = true;
                 }
                 report.state = NAV_RUNNING;
-                if (autonomous) {
-                    const NavTrackStatus result = NavTrackStep(&tracker, &active.path, &world,
-                                                               track, dt, &left, &right);
+                if (retreating) {
+                    /* Rear observation is mandatory even when general near-stop is off. */
+                    taskENTER_CRITICAL();
+                    const NavLidarStatus rear = lidar_status;
+                    taskEXIT_CRITICAL();
+                    if (!lidar_receiving || !NavReverseObserved(&rear, osKernelGetTickCount())) {
+                        report.state = NAV_LIDAR_STOP;
+                        report.obstacle_stop = rear.reverse_obstacle;
+                        report.fault = rear.reverse_obstacle.distance_mm ? FAULT_OBSTACLE : FAULT_LIDAR_BLIND;
+                    } else {
+                        const NavTrackStatus result = NavReverseStep(&active.reverse_origin, &estimate, &left, &right);
+                        if (result == NAV_TRACK_ARRIVED) {
+                            report.state = NAV_DONE;
+                            report.index = 1u;
+                        } else if (result != NAV_TRACK_RUNNING) {
+                            report.state = NAV_FAULT;
+                            report.fault = FAULT_CONTROL;
+                        }
+                    }
+                } else if (autonomous) {
+                    NavSpeedLimits limits = NavSpeedFromPots(s_mv1, s_mv2);
+                    if (active.verified_turn) limits.pivot_deg_s = AMR_AUTO_MIN_DEG_S;
+                    const NavTrackStatus result = NavTrackDrive(&tracker, &active.path, &world,
+                                                                track, dt, &limits, &left, &right);
                     report.index = (uint8_t)tracker.waypoint_index;
                     report.state = result == NAV_TRACK_RUNNING ? NAV_RUNNING :
                                    (result == NAV_TRACK_ARRIVED ? NAV_DONE : NAV_FAULT);
@@ -1846,7 +2216,7 @@ static void Task_Ctrl(void *arg)
         if (PART2_ENABLE_MOTORS && report.state == NAV_RUNNING) {
             const float fastest = fmaxf(fabsf(left), fabsf(right));
             const float speed_cap = 0.10f + (AMR_WHEEL_LIMIT_MPS - 0.10f) * s_mv1 / 3300.0f;
-            if (fastest > speed_cap) {
+            if (!autonomous && fastest > speed_cap) {
                 const float scale = speed_cap / fastest;
                 left *= scale;
                 right *= scale;
@@ -1872,8 +2242,10 @@ static void Task_Ctrl(void *arg)
         report.ticks_r = now_r;
         report.pwm_l = 0;
         report.pwm_r = 0;
-        const float u_l = report.state == NAV_RUNNING ? NavMotorStep(&l_pid, left, actual_l, dt) : 0.0f;
-        const float u_r = report.state == NAV_RUNNING ? NavMotorStep(&r_pid, right, actual_r, dt) : 0.0f;
+        const float u_l = report.state == NAV_RUNNING ?
+                          NavMotorStep(&l_pid, left, actual_l, dt, applied_l * 0.001f) : 0.0f;
+        const float u_r = report.state == NAV_RUNNING ?
+                          NavMotorStep(&r_pid, right, actual_r, dt, applied_r * 0.001f) : 0.0f;
         taskENTER_CRITICAL();
         const bool driving = report.state == NAV_RUNNING && newest_command == selected && !operator_stop;
         if (!driving) {
@@ -1921,89 +2293,115 @@ static uint16_t read_pot(uint8_t channel)
     return value <= 4095u ? (uint16_t)(((uint32_t)value * 3300u) / 4095u) : 0u;
 }
 
-enum { OLED_SEGMENT_BYTES = 32u, OLED_SEGMENTS_PER_PAGE = 128u / OLED_SEGMENT_BYTES };
-static volatile uint32_t oled_segments_written;
-static volatile uint32_t oled_write_failures;
+/* ======================================================= OLED module key K2 ==*/
+/* Restored 2026-12-11: K2 is wired to PB0 on the OLED carrier and pulls the pad
+ * high while it is pressed (the pad idles low). The idle level is learnt at boot
+ * so either polarity works, and one press starts the free exploration. */
+#define AMR_KEY2_PORT GPIOB
+#define AMR_KEY2_PIN  GPIO_PIN_0
 
-static bool oled_flush_page(uint8_t page, uint8_t segment)
+static int8_t key2_idle = -1;
+static volatile uint32_t key2_presses;
+
+static void key2_init(void)
 {
-    const uint8_t offset = (uint8_t)(segment * OLED_SEGMENT_BYTES);
-    const uint8_t column = (uint8_t)(offset + OLED_COL_OFFSET);
-    uint8_t cursor[] = {0u, (uint8_t)(0xB0u | page),
-                        column & 15u, (uint8_t)(0x10u | (column >> 4))};
-    if (!i2c_wait_bus_idle() ||
-        i2c_finish_transfer(HAL_I2C_Master_Transmit(&hi2c1, OLED_ADDR, cursor, sizeof cursor, 2u)) != HAL_OK) {
-        return false;
+    GPIO_InitTypeDef g = {0};
+
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    g.Pin  = AMR_KEY2_PIN;
+    g.Mode = GPIO_MODE_INPUT;
+    g.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(AMR_KEY2_PORT, &g);
+
+    key2_idle = HAL_GPIO_ReadPin(AMR_KEY2_PORT, AMR_KEY2_PIN) == GPIO_PIN_SET ? 1 : 0;
+    key2_log("idle", key2_idle);
+}
+
+/* Two samples at the opposite level fire once; the key must be released (and the
+ * next press counted from scratch) before it can fire again. */
+static void key2_poll(void)
+{
+    static uint8_t count;
+    static bool armed = true;
+    const int level = HAL_GPIO_ReadPin(AMR_KEY2_PORT, AMR_KEY2_PIN) == GPIO_PIN_SET ? 1 : 0;
+
+    if (key2_idle < 0 || level == key2_idle) {
+        count = 0u;
+        armed = true;
+        return;
     }
-    /* HAL issues STOP but may return before the hardware clears BUSY. */
-    oled_line[0] = 0x40u;
-    memcpy(&oled_line[1], &oled_fb[(size_t)page * 128u + offset], OLED_SEGMENT_BYTES);
-    return i2c_finish_transfer(HAL_I2C_Master_Transmit(&hi2c1, OLED_ADDR, oled_line,
-                                                      OLED_SEGMENT_BYTES + 1u, 5u)) == HAL_OK;
+    if (!armed || ++count < 2u) return;
+    count = 0u;
+    armed = false;
+    key2_presses++;
+    key2_log("stop", level);
+    submit_command((Cmd_t){ .kind = 'S' });           /* emergency stop */
+}
+
+/* Reports the first pad that moved on the telemetry link too; the OLED bottom
+ * line carries the same answer for when the link is not being watched. */
+static void key2_log(const char *what, int level)
+{
+    char buf[32];
+    const int n = snprintf(buf, sizeof buf, "[K2] %s=%d\r\n", what, level);
+    if (n > 0 && (size_t)n < sizeof buf) uart4_tx_bytes((const uint8_t *)buf, (uint16_t)n);
 }
 
 static void Task_UI(void *arg)
 {
     (void)arg;
     uint32_t time = osKernelGetTickCount();
-    uint8_t row = 0u, segment = 0u;
+    uint8_t row = 0u;
     for (;;) {
         wait_period(&time, 50u);
         const uint32_t start = timing_begin(TIME_OLED);
-        if (oled_ok && segment == 0u) {
-            char line[32];
-            taskENTER_CRITICAL();
-            const NavReport status = nav_report;
-            const AmrStatus mission = amr_status;
-            const int x = (int)odom_x, y = (int)odom_y, yaw = (int)odom_th_deg;
-            taskEXIT_CRITICAL();
-            memset(oled_fb + (size_t)row * 128u, 0, 128u);
-            switch (row) {
-                case 0: snprintf(line, sizeof line, "AMR %s %s N%u", PART2_ENABLE_MOTORS ? "DRIVE" : "BENCH",
-                                 mission.round_trip ? "2WAY" : "1WAY", (unsigned)AMR_LIDAR_NEAR_STOP_MM); break;
-                case 1: snprintf(line, sizeof line, "X %d Y %d", x, y); break;
-                case 2: snprintf(line, sizeof line, "YAW %d", yaw); break;
-                case 3: snprintf(line, sizeof line, "EXIT %d %d", mission.exit_x_mm, mission.exit_y_mm); break;
-                case 4:
-                    if (mission.state == AMR_RECOVERING) {
-                        snprintf(line, sizeof line, "REPLANNING");
-                    } else if (status.state == NAV_LIDAR_STOP) {
-                        snprintf(line, sizeof line, "%s", status.fault == FAULT_OBSTACLE ?
-                                 "OBSTACLE STOP" : status.fault == FAULT_LIDAR_BLIND ?
-                                 "NO ECHO STOP" : "LIDAR LOST STOP");
-                    } else {
-                        static const char *const names[] = {"IDLE", "TO EXIT", "AT EXIT", "RETURN",
-                                                           "COMPLETE", "STOPPED", "FAILED", "GOTO"};
-                        snprintf(line, sizeof line, "%s E%u M%u", names[mission.state],
-                                 (unsigned)mission.reason, (unsigned)status.fault);
-                    }
-                    break;
-                case 5: {
-                    static const char *const imu_names[] = {"LINK", "CAL", "OK"};
-                    snprintf(line, sizeof line, "IMU %s ICP %lu", imu_names[status.imu_state],
-                             (unsigned long)mission.matches);
-                    break;
+        char line[32];
+        if (AMR_ENABLE_OLED) key2_poll();
+        taskENTER_CRITICAL();
+        const NavReport status = nav_report;
+        const AmrStatus mission = amr_status;
+        const int x = (int)odom_x, y = (int)odom_y, yaw = (int)odom_th_deg;
+        taskEXIT_CRITICAL();
+        switch (row) {
+            case 0: snprintf(line, sizeof line, "K%u %s %s%s", (unsigned)key2_presses,
+                             PART2_ENABLE_MOTORS ? "DRV" : "BENCH",
+                             mission.round_trip ? "2WAY" : "1WAY", explore_active ? " EXP" : ""); break;
+            case 1: snprintf(line, sizeof line, "X %d Y %d", x, y); break;
+            case 2: snprintf(line, sizeof line, "YAW %d", yaw); break;
+            case 3: snprintf(line, sizeof line, "EXIT %d %d", mission.exit_x_mm, mission.exit_y_mm); break;
+            case 4:
+                if (mission.state == AMR_RECOVERING) {
+                    snprintf(line, sizeof line, "REPLANNING");
+                } else if (status.state == NAV_LIDAR_STOP) {
+                    snprintf(line, sizeof line, "%s", status.fault == FAULT_OBSTACLE ?
+                             "OBSTACLE STOP" : status.fault == FAULT_LIDAR_BLIND ?
+                             "NO ECHO STOP" : "LIDAR LOST STOP");
+                } else {
+                    static const char *const names[] = {"IDLE", "TO EXIT", "AT EXIT", "RETURN",
+                                                       "COMPLETE", "STOPPED", "FAILED", "GOTO"};
+                    snprintf(line, sizeof line, "%s E%u M%u", names[mission.state],
+                             (unsigned)mission.reason, (unsigned)status.fault);
                 }
-                case 6: snprintf(line, sizeof line, "SCAN %lu WP %u/%u", (unsigned long)mission.scans,
-                                 (unsigned)status.index, (unsigned)status.count); break;
-                default: snprintf(line, sizeof line, "OUT %lus BACK %lus",
-                                  (unsigned long)(mission.exit_ms / 1000u),
-                                  (unsigned long)(mission.return_ms / 1000u)); break;
+                break;
+            case 5: {
+                static const char *const imu_names[] = {"LINK", "CAL", "OK"};
+                snprintf(line, sizeof line, "IMU %s ICP %lu", imu_names[status.imu_state],
+                         (unsigned long)mission.matches);
+                break;
             }
-            oled_str(0, row, line);
+            case 6: snprintf(line, sizeof line, "SCAN %lu WP %u/%u", (unsigned long)mission.scans,
+                             (unsigned)status.index, (unsigned)status.count); break;
+            default:
+                if (mission.state == AMR_FAILED)
+                    snprintf(line, sizeof line, "FAIL R%u", (unsigned)mission.reason);
+                else
+                    snprintf(line, sizeof line, "OUT %lus BACK %lus",
+                             (unsigned long)(mission.exit_ms / 1000u),
+                             (unsigned long)(mission.return_ms / 1000u));
+                break;
         }
-        if (oled_ok && osMutexAcquire(Mtx_I2C, 2u) == osOK) {
-            if (oled_flush_page(row, segment)) {
-                ++oled_segments_written;
-                if (++segment == OLED_SEGMENTS_PER_PAGE) {
-                    segment = 0u;
-                    row = (row + 1u) & 7u;
-                }
-            } else {
-                ++oled_write_failures;
-            }
-            (void)osMutexRelease(Mtx_I2C);
-        }
+        oled_render_page(row, line);
+        row = (uint8_t)((row + 1u) % AMR_OLED_PAGES);
         timing_end(TIME_OLED, start);
     }
 }
@@ -2053,6 +2451,25 @@ static void transmit_motion_status(const NavReport *report, const ControlReport 
     transmit_line(line, n, sizeof line);
 }
 
+static void transmit_plan_diagnostic(void)
+{
+    taskENTER_CRITICAL();
+    const bool pending = plan_log_read != plan_log_write;
+    const PlanDiagnostic log = plan_log[plan_log_read];
+    taskEXIT_CRITICAL();
+    if (!pending) return;
+
+    char line[80];
+    const int n = snprintf(line, sizeof line, "K %lu %lu %lu %d %d %d %s\r\n",
+                           (unsigned long)log.run, (unsigned long)log.board_ms, (unsigned long)log.scans,
+                           log.selection.current, log.selection.next, log.selection.wall_confirmed, log.reason);
+    if (n <= 0 || (size_t)n >= sizeof line || n > TX_CAPACITY - tx_size) return;
+    transmit_line(line, n, sizeof line);
+    taskENTER_CRITICAL();
+    plan_log_read = (plan_log_read + 1u) % PLAN_DIAGNOSTIC_SLOTS;
+    taskEXIT_CRITICAL();
+}
+
 static void Task_Tx(void *arg)
 {
     (void)arg;
@@ -2083,8 +2500,55 @@ static void Task_Tx(void *arg)
         taskEXIT_CRITICAL();
         const bool scan_tick = (sequence % 8u) == 7u;
         transmit_drive_line(&report);
-        char line[152];
+        char line[180];
         int n;
+        /* Lead a light burst so the BLE bridge forwards the diagnostics. */
+        if (sequence % 10u == 3u && !scan_tick) {
+            taskENTER_CRITICAL();
+            const uint16_t pot1 = s_mv1, pot2 = s_mv2;
+            const uint32_t fixes = pivot_fixes;
+            const float yaw_sum = pivot_yaw_sum;
+            taskEXIT_CRITICAL();
+            const NavSpeedLimits caps = NavSpeedFromPots(pot1, pot2);
+            n = snprintf(line, sizeof line, "Q %lu %u %u %u %u %lu %ld\r\n",
+                         (unsigned long)osKernelGetTickCount(), (unsigned)pot1, (unsigned)pot2,
+                         (unsigned)caps.straight_mm_s, (unsigned)caps.pivot_deg_s,
+                         (unsigned long)fixes, lroundf(57295.7795f * yaw_sum));
+            transmit_line(line, n, sizeof line);
+        }
+        if (sequence % 20u == 6u) {
+            n = snprintf(line, sizeof line, "U %lu %lu %lu %u %u\r\n",
+                         (unsigned long)osKernelGetTickCount(), (unsigned long)osThreadGetStackSpace(hTaskPlan),
+                         (unsigned long)attrPlan.stack_size, boot_flags, previous_overflow);
+            transmit_line(line, n, sizeof line);
+        }
+        if (sequence % 20u == 2u) {
+            uint32_t imu_fail[AMR_I2C_RESULT_COUNT], oled_fail[AMR_I2C_RESULT_COUNT] = {0};
+            taskENTER_CRITICAL();
+            memcpy(imu_fail, imu_i2c_errors, sizeof imu_fail);
+            if (AMR_ENABLE_OLED) memcpy(oled_fail, oled.errors, sizeof oled_fail);
+            const unsigned paused = AMR_ENABLE_OLED && oled.paused;
+            const uint32_t chunks = AMR_ENABLE_OLED ? oled.chunks_sent : 0u;
+            const uint32_t max_gap = imu_sample_gap_max;
+            const unsigned oled_enabled = AMR_ENABLE_OLED && !oled.writes_disabled;
+            const unsigned oled_ready = AMR_ENABLE_OLED && oled_standby();
+            const uint32_t switch_count = AMR_ENABLE_OLED ? oled.switch_count : 0u;
+            const uint32_t switch_ms = AMR_ENABLE_OLED ? oled.switch_ms : 0u;
+            const uint32_t switch_chunks = AMR_ENABLE_OLED ? oled.chunks_at_switch : 0u;
+            taskEXIT_CRITICAL();
+            n = snprintf(line, sizeof line, "F %lu %lu %lu %lu %lu %lu %lu %lu %u %lu %lu %lu %u %u %lu %lu %lu\r\n",
+                         (unsigned long)imu_fail[AMR_I2C_NACK], (unsigned long)imu_fail[AMR_I2C_TIMEOUT],
+                         (unsigned long)imu_fail[AMR_I2C_BUSY], (unsigned long)imu_fail[AMR_I2C_OTHER],
+                         (unsigned long)oled_fail[AMR_I2C_NACK], (unsigned long)oled_fail[AMR_I2C_TIMEOUT],
+                         (unsigned long)oled_fail[AMR_I2C_BUSY], (unsigned long)oled_fail[AMR_I2C_OTHER],
+                         paused, (unsigned long)chunks, (unsigned long)max_gap,
+                         (unsigned long)imu_bus_recoveries, oled_enabled, oled_ready,
+                         (unsigned long)switch_count, (unsigned long)switch_ms, (unsigned long)switch_chunks);
+            transmit_line(line, n, sizeof line);
+        }
+        /* Keep the existing mission and scan bursts intact. On light ticks,
+         * put the record ahead of map rows so short BLE bursts retain it. */
+        if (!scan_tick && sequence % 4u != 0u) transmit_plan_diagnostic();
         if (sequence % 4u == 0u) {
             char home[20] = "";
             transmit_motion_status(&report, &control, &scan);
@@ -2164,7 +2628,7 @@ static void Task_Tx(void *arg)
             transmit_line(line, n, sizeof line);
             const long imu_age_ms = samples.consecutive ? (long)((microseconds() - samples.sample_us) / 1000u) : -1L;
             n = snprintf(line, sizeof line, "I %u %ld %lu %lu %lu\r\n", (unsigned)report.imu_state,
-                         imu_age_ms, (unsigned long)imu_errors, (unsigned long)imu_mutex_misses,
+                         imu_age_ms, (unsigned long)imu_errors, 0ul,
                          (unsigned long)imu_bus_recoveries);
             transmit_line(line, n, sizeof line);
             n = snprintf(line, sizeof line, "RT ax=%d ay=%d az=%d gz=%d eL=%d eR=%d oX=%d oY=%d oT=%d o1=%u o2=%u o3=%u im=%lu cal=%u lk=%u pk=%lu\r\n",
@@ -2177,7 +2641,7 @@ static void Task_Tx(void *arg)
             n = snprintf(line, sizeof line, "D %lu %lu %lu %lu %lu %lu %lu\r\n",
                          (unsigned long)lidar_drop, (unsigned long)cmd_drop, (unsigned long)path_drop,
                          (unsigned long)imu_sem_full, (unsigned long)imu_errors,
-                         (unsigned long)i2c_wait_max, (unsigned long)rx_drop);
+                         0ul, (unsigned long)rx_drop);
             transmit_line(line, n, sizeof line);
         }
         flush_telemetry();
@@ -2344,10 +2808,18 @@ static void motor_brake(void)
 /* ================================================================== main === */
 int main(void)
 {
+    const uint32_t reset = RCC->CSR;
+    boot_flags = (reset >> 24) & 0xfeu;
+    if (!(reset & (RCC_CSR_PORRSTF | RCC_CSR_BORRSTF)) &&
+        (overflow_marker & ~0xffu) == OVERFLOW_MAGIC)
+        previous_overflow = overflow_marker & 0xffu;
+    overflow_marker = 0u;
+    __HAL_RCC_CLEAR_RESET_FLAGS();
     HAL_Init();
     SystemClock_Config();
 
     MX_GPIO_Init();
+    key2_init();                /* OLED carrier K2 on PB11: free exploration */
     init_measurement_clock();
     MX_DMA_Init();
     MX_I2C1_Init();
@@ -2382,19 +2854,8 @@ int main(void)
                imu_ok ? "OK" : "FAIL");
     }
 
-    oled_ok = 0;
-    for (uint8_t i = 0; i < i2c_count; i++)
-        if (i2c_found[i] == 0x3Cu) oled_ok = 1;
-
-    oled_clear();
-    HAL_Delay(100);
-    if (oled_ok) {
-        oled_init();
-        HAL_Delay(20);
-        oled_str(0, 0, "RTOS BOOT");
-        oled_flush();
-    }
-    printf("[OLED] addr 0x3C -> %s\r\n", oled_ok ? "OK" : "NOT FOUND");
+    printf(AMR_ENABLE_OLED ? "[OLED] initialization scheduled after stable IMU samples\r\n" :
+                            "[OLED] I2C access disabled\r\n");
 
     /* ---- 雷达在 RTOS 对象建好之后再启动，避免 DMA 中断早于队列创建 ---- */
 
@@ -2407,17 +2868,14 @@ int main(void)
     const osMessageQueueAttr_t commands = { .name = "Q_Cmd" };
     const osMessageQueueAttr_t paths = { .name = "Q_Path" };
     const osSemaphoreAttr_t imu_trigger = { .name = "TIM2_IMU" };
-    const osMutexAttr_t i2c = { .name = "I2C1", .attr_bits = osMutexPrioInherit };
     Q_Lidar = osMessageQueueNew(4u, sizeof(LidarChunk_t), &lidar);
     Q_Cmd = osMessageQueueNew(8u, sizeof(Cmd_t), &commands);
     Q_Path = osMessageQueueNew(2u, sizeof(PathMessage), &paths);
     Sem_IMU = osSemaphoreNew(1u, 0u, &imu_trigger);
-    Mtx_I2C = osMutexNew(&i2c);
-    printf("[RTOS] objects q=%p/%p/%p sem=%p mtx=%p\r\n",
-           (void *)Q_Lidar, (void *)Q_Cmd, (void *)Q_Path,
-           (void *)Sem_IMU, (void *)Mtx_I2C);
+    printf("[RTOS] objects q=%p/%p/%p sem=%p\r\n",
+           (void *)Q_Lidar, (void *)Q_Cmd, (void *)Q_Path, (void *)Sem_IMU);
 
-    if (!Q_Lidar || !Q_Cmd || !Q_Path || !Sem_IMU || !Mtx_I2C) {
+    if (!Q_Lidar || !Q_Cmd || !Q_Path || !Sem_IMU) {
         printf("[RTOS] object create FAILED\r\n");
         Error_Handler();
     }
@@ -2425,14 +2883,15 @@ int main(void)
     hTaskIMU   = osThreadNew(Task_IMU,   NULL, &attrIMU);
     hTaskLidar = osThreadNew(Task_Lidar, NULL, &attrLidar);
     hTaskCtrl  = osThreadNew(Task_Ctrl,  NULL, &attrCtrl);
-    hTaskUI    = osThreadNew(Task_UI,    NULL, &attrUI);
+    if (AMR_ENABLE_OLED) hTaskUI = osThreadNew(Task_UI, NULL, &attrUI);
     hTaskRx    = osThreadNew(Task_Rx,    NULL, &attrRx);
     hTaskPlan  = osThreadNew(Task_Plan,  NULL, &attrPlan);
     hTaskTx    = osThreadNew(Task_Tx,    NULL, &attrTx);
     printf("[RTOS] tasks %p/%p/%p/%p\r\n",
            (void *)hTaskIMU, (void *)hTaskLidar,
            (void *)hTaskCtrl, (void *)hTaskUI);
-    if (!hTaskIMU || !hTaskLidar || !hTaskCtrl || !hTaskUI || !hTaskRx || !hTaskPlan || !hTaskTx) {
+    if (!hTaskIMU || !hTaskLidar || !hTaskCtrl || (AMR_ENABLE_OLED && !hTaskUI) ||
+        !hTaskRx || !hTaskPlan || !hTaskTx) {
         printf("[RTOS] thread create FAILED\r\n");
         Error_Handler();
     }
@@ -2633,7 +3092,10 @@ void vApplicationMallocFailedHook(void)
 
 void vApplicationStackOverflowHook(TaskHandle_t handle, char *name)
 {
-    (void)handle;
     (void)name;
+    /* No formatting, heap or RTOS calls on a possibly corrupt task stack. */
+    overflow_marker = OVERFLOW_MAGIC | (handle == hTaskPlan ? 1u : handle == hTaskCtrl ? 2u :
+        handle == hTaskIMU ? 3u : handle == hTaskLidar ? 4u : handle == hTaskRx ? 5u :
+        handle == hTaskTx ? 6u : handle == hTaskUI ? 7u : 8u);
     Error_Handler();
 }

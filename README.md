@@ -1,6 +1,6 @@
-# Team016 AMR · v5.0 · Centreline sampling
+# Team016 AMR · v6.0 · Maze exploration and OLED
 
-2026-12-09 snapshot. Select returns near bin centres and update maze spacing and telemetry.
+2026-12-11 snapshot. Integrate maze search, turn recovery, OLED rendering and K2 input.
 
 [STM32 firmware](firmware) · [Build script](firmware/build.ps1) · [PC tools](pc) · [Protocol tests](pc/part2_protocol.test.js)
 

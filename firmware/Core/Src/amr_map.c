@@ -25,7 +25,9 @@
 #define ICP_ANCHORED_MAX_SHIFT_M 0.035f
 /* A pivot paints with odometry yaw. Slip of a few degrees stamps the same
  * wall into the next cell. Align that sweep, and drop it if it still misses. */
-#define ICP_TURN_YAW_MIN_RAD 0.008f
+/* A one-degree discrepancy is 17 mm at 1 m (one quarter of a map cell).
+ * Avoid committing sub-bin wall-fit jitter to all subsequent odometry. */
+#define ICP_TURN_YAW_MIN_RAD 0.017453293f
 #define ICP_TURN_YAW_MAX_RAD 0.16f
 #define ICP_TURN_REJECT_RMS_M 0.04f
 #define BIN_COS 0.99904822158f
@@ -34,6 +36,8 @@
 #define EVIDENCE_MIN (-EVIDENCE_MAX)
 #define EVIDENCE_HIT 4
 #define EVIDENCE_FREE (-2)
+#define EVIDENCE_NEAR_HIT_FREE (-1)
+#define EVIDENCE_OCCUPIED 3
 
 typedef struct {
     NavPoint point;
@@ -105,8 +109,10 @@ AmrCell AmrMapCell(const AmrMap *map, int x, int y)
     if (!inside(x, y)) {
         return AMR_CELL_OCCUPIED;
     }
-    const int evidence = map->evidence[y * AMR_MAP_SIZE + x];
-    if (evidence >= 3) {
+    const unsigned index = (unsigned)(y * AMR_MAP_SIZE + x);
+    const int evidence = map->evidence[index];
+    if (evidence >= EVIDENCE_OCCUPIED ||
+        (map->maze_wall_mask[index / 8u] & (1u << (index % 8u))) != 0u) {
         return AMR_CELL_OCCUPIED;
     }
     return evidence <= EVIDENCE_FREE ? AMR_CELL_FREE : AMR_CELL_UNKNOWN;
@@ -316,7 +322,8 @@ static bool refine_pose(AmrMap *map, const LocalPoint *points,
     if (initial_pairs < ICP_MIN_PAIRS || 5U * initial_pairs < 2U * valid_normals) {
         return false;
     }
-    float mean_error = system.squared_error / (float)initial_pairs;
+    const float initial_error = system.squared_error / (float)initial_pairs;
+    float mean_error = initial_error;
     for (unsigned i = 0; i < ICP_ITERATIONS; ++i) {
         const NavPose delta = icp_increment(system, lock_heading);
         const NavPose next = {estimate.x_m + delta.x_m, estimate.y_m + delta.y_m,
@@ -352,8 +359,19 @@ static bool refine_pose(AmrMap *map, const LocalPoint *points,
         estimate.x_m = initial.x_m;
         estimate.y_m = initial.y_m;
         if (fabsf(yaw_delta) < ICP_TURN_YAW_MIN_RAD) {
+            map->icp_residual_m = sqrtf(initial_error);
             return false;
         }
+        /* Re-score the actual yaw-only pose. A fit that was good only with
+         * the discarded translation must not steer the following straight. */
+        const IcpSystem pivot = correspondences(map, points, count, &estimate);
+        if (pivot.pairs < ICP_MIN_PAIRS || 5u * pivot.pairs < 4u * initial_pairs ||
+            pivot.squared_error >= 0.80f * initial_error * pivot.pairs ||
+            pivot.squared_error > ICP_TURN_REJECT_RMS_M * ICP_TURN_REJECT_RMS_M * pivot.pairs) {
+            map->icp_residual_m = sqrtf(initial_error);
+            return false;
+        }
+        map->icp_residual_m = sqrtf(pivot.squared_error / (float)pivot.pairs);
     }
     const NavPoint sensor = NavLidarOrigin(&estimate);
     if (map->icp_residual_m > ICP_MAX_RMS_M ||
@@ -421,11 +439,12 @@ static void trace_ray(AmrMap *map, int x, int y, int end_x, int end_y, bool hit)
     const int step_y = y < end_y ? 1 : -1;
     int error = dx + dy;
     while (inside(x, y)) {
-        const bool terminal = x == end_x && y == end_y;
-        mark_cell(terminal && hit ? map->hit_mask : map->free_mask, x, y);
-        if (terminal) {
+        if (x == end_x && y == end_y) {
+            mark_cell(hit ? map->hit_mask : map->free_mask, x, y);
             break;
         }
+        const int previous_x = x;
+        const int previous_y = y;
         const int twice_error = 2 * error;
         if (twice_error >= dy) {
             error += dy;
@@ -435,6 +454,10 @@ static void trace_ray(AmrMap *map, int x, int y, int end_x, int end_y, bool hit)
             error += dx;
             y += step_y;
         }
+        /* A return in the next cell can belong to the same wall surface. */
+        const bool just_before_hit = hit && x == end_x && y == end_y;
+        mark_cell(just_before_hit ? map->near_hit_free_mask : map->free_mask,
+                  previous_x, previous_y);
     }
 }
 
@@ -443,6 +466,7 @@ static void integrate_scan(AmrMap *map, const AmrScan *scan, NavPose midpoint, f
 {
     const float bin_rad = TWO_PI / (float)AMR_SCAN_BINS;
     memset(map->free_mask, 0, sizeof map->free_mask);
+    memset(map->near_hit_free_mask, 0, sizeof map->near_hit_free_mask);
     memset(map->hit_mask, 0, sizeof map->hit_mask);
     for (unsigned i = 0; i < AMR_SCAN_BINS; ++i) {
         const uint16_t range = scan->distance_mm[i];
@@ -470,12 +494,12 @@ static void integrate_scan(AmrMap *map, const AmrScan *scan, NavPose midpoint, f
             trace_ray(map, from_x, from_y, end_x, end_y, hit);
         }
     }
-    /* Count each cell only once per scan. A hit takes priority over rays that
-     * traverse the same cell at a different angle. */
+    /* Count each cell only once per scan: hit, clear traversal, then near-hit clearance. */
     for (unsigned block = 0; block < AMR_MAP_MASK_BYTES; ++block) {
         const uint8_t hit_mask = map->hit_mask[block];
         const uint8_t free_mask = map->free_mask[block];
-        if ((hit_mask | free_mask) == 0U) {
+        const uint8_t near_hit_free_mask = map->near_hit_free_mask[block];
+        if ((hit_mask | free_mask | near_hit_free_mask) == 0U) {
             continue;
         }
         for (unsigned bit = 0; bit < 8U; ++bit) {
@@ -486,6 +510,8 @@ static void integrate_scan(AmrMap *map, const AmrScan *scan, NavPose midpoint, f
                 evidence += EVIDENCE_HIT;
             } else if ((free_mask & mask) != 0U) {
                 evidence += EVIDENCE_FREE;
+            } else if ((near_hit_free_mask & mask) != 0U) {
+                evidence += evidence >= EVIDENCE_OCCUPIED ? EVIDENCE_NEAR_HIT_FREE : EVIDENCE_FREE;
             }
             if (evidence > EVIDENCE_MAX) {
                 evidence = EVIDENCE_MAX;
@@ -537,7 +563,33 @@ bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
     const NavPoint sensor = NavLidarOrigin(pose);
     if (!AmrMapWorldToCell(sensor.x_m, sensor.y_m, &x, &y)) return false;
     integrate_scan(map, scan, *pose, yaw_travel_rad, x_travel_m, y_travel_m, x, y);
-    save_reference(map, points, count, pose);
+    /* On a pivot compare a short arc to one stable reference. Small errors
+     * then accumulate against that reference instead of being forgotten
+     * every sweep. Limit both the baseline and angle to retain overlap. */
+    const bool short_arc = moving && turning && map->heading_anchored &&
+        map->reference_count >= ICP_MIN_PAIRS && map->icp_rotation_rad == 0.0f &&
+        fabsf(remainderf(pose->yaw_rad - map->reference_pose.yaw_rad, TWO_PI)) < 0.45f &&
+        hypotf(pose->x_m - map->reference_pose.x_m, pose->y_m - map->reference_pose.y_m) < 0.025f;
+    if (!short_arc) save_reference(map, points, count, pose);
     ++map->scans;
+    return true;
+}
+
+bool AmrMapUpdateOdom(AmrMap *map, const AmrScan *scan, NavPose odom, NavTransform *transform,
+                      bool moving, float dx, float dy, float turn)
+{
+    const float c = cosf(transform->yaw_rad), s = sinf(transform->yaw_rad);
+    const NavPose predicted = NavMapPose(odom, *transform);
+    NavPose matched = predicted;
+    if (!AmrMapUpdate(map, scan, &matched, moving, c * dx - s * dy, s * dx + c * dy, turn))
+        return false;
+    if (map->heading_anchored && map->icp_rotation_rad == 0.0f) {
+        transform->x_m += matched.x_m - predicted.x_m;
+        transform->y_m += matched.y_m - predicted.y_m;
+    } else {
+        /* Anchor at the measured axle, not (0,0). A yaw change alone would
+         * otherwise move a car 3 m from the origin by 157 mm for a 3 deg fix. */
+        *transform = NavAlignPose(odom, matched);
+    }
     return true;
 }

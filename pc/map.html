@@ -121,6 +121,7 @@
   <button id="btnHome" type="button" disabled>返回任务起点</button>
   <button id="btnMode" type="button" disabled>切换往返模式</button>
   <button id="btnStop" type="button" disabled>STOP</button>
+  <button id="btnOledWrite" type="button" disabled>OLED 写入</button>
   <label>手动目标 X（m） <input id="goalX" type="number" min="-3" max="3" step="0.001" value="0.00"></label>
   <label>Y（m） <input id="goalY" type="number" min="-3" max="3" step="0.001" value="1.354"></label>
   <button id="btnGoto" type="button" disabled>手动 GOTO</button>
@@ -131,6 +132,7 @@
 <section class="mission-status" aria-label="任务状态">
   <div id="dMission" role="status">等待 AMR 任务遥测</div>
   <div id="dMapping">等待占据栅格和 ICP 诊断</div>
+  <div id="dLastPlan"></div>
 </section>
 
 <section id="driveStatus" class="drive-status" aria-label="固件版本与驱动诊断">
@@ -139,6 +141,7 @@
   <div id="dDriveReadings"></div>
   <div id="dObstacleReadings">等待 LiDAR 测距诊断</div>
   <div id="dControlReadings">等待轮速与航向诊断</div>
+  <div id="dSpeedLimits">等待 OT1 / OT2 限速数据</div>
 </section>
 
 <div class="statcard">
@@ -168,6 +171,7 @@
     <tbody id="timingBody"></tbody>
   </table>
   <div id="dDiagnostics">等待固件诊断数据</div>
+  <div id="dPlanStack">等待规划栈数据</div>
 </details>
 
 <div class="evt">
@@ -191,7 +195,7 @@
   浅灰为占据，深蓝为已知空闲，绿色为实时点云，橙色为固件规划路径。
 </div>
 
-<script src="part2_protocol.js?v=677"></script>
+<script src="part2_protocol.js?v=plan-log"></script>
 <script>
 "use strict";
 
@@ -242,6 +246,8 @@ const st = {
   driveAt: 0,
   imuDiagnostics: null,
   imuAt: 0,
+  oledSwitch: null,
+  oledPending: null,
   obstacleStatus: null,
   obstacleAt: 0,
   controlStatus: null,
@@ -823,10 +829,15 @@ const CSV_BASE_FIELDS = ["x_m", "y_m", "heading_deg", "run", "state", "goal_x_m"
 const CSV_TASK_OFFSET = CSV_BASE_FIELDS.indexOf("task_or_command");
 const CSV_HEADER = ["time_ms", "source", "kind", ...CSV_BASE_FIELDS,
                     ...Part2Protocol.diagnosticFields, ...Part2Protocol.driveFields,
-                    ...Part2Protocol.obstacleFields, ...Part2Protocol.controlFields];
+                    ...Part2Protocol.obstacleFields, ...Part2Protocol.controlFields, ...Part2Protocol.i2cFields,
+                    ...Part2Protocol.planFields, ...Part2Protocol.stackFields, ...Part2Protocol.speedFields];
 const CSV_OBSTACLE_OFFSET = CSV_BASE_FIELDS.length + Part2Protocol.diagnosticFields.length + Part2Protocol.driveFields.length;
 const CSV_CONTROL_OFFSET = CSV_OBSTACLE_OFFSET + Part2Protocol.obstacleFields.length;
-const CSV_DATA_COLUMNS = CSV_CONTROL_OFFSET + Part2Protocol.controlFields.length;
+const CSV_I2C_OFFSET = CSV_CONTROL_OFFSET + Part2Protocol.controlFields.length;
+const CSV_PLAN_OFFSET = CSV_I2C_OFFSET + Part2Protocol.i2cFields.length;
+const CSV_STACK_OFFSET = CSV_PLAN_OFFSET + Part2Protocol.planFields.length;
+const CSV_SPEED_OFFSET = CSV_STACK_OFFSET + Part2Protocol.stackFields.length;
+const CSV_DATA_COLUMNS = CSV_SPEED_OFFSET + Part2Protocol.speedFields.length;
 const timingRows = new Map();
 for (const [index, task] of Part2Protocol.timingTasks.entries()) {
   const row = document.getElementById("timingBody").insertRow();
@@ -874,6 +885,9 @@ function samplePose(timestamp = performance.now()) {
 }
 
 function clearWorldFrame() {
+  document.getElementById("dLastPlan").textContent = "";
+  st.speedAt = null;
+  document.getElementById("dSpeedLimits").textContent = "等待 OT1 / OT2 限速数据";
   st.nav = null;
   st.waypoints.clear();
   st.revision = null;
@@ -914,6 +928,9 @@ function resetNavigation() {
   st.driveAt = 0;
   st.imuDiagnostics = null;
   st.imuAt = 0;
+  st.i2cDiagnostics = null;
+  st.i2cAt = 0;
+  st.oledSwitch = st.oledPending = null;
   st.obstacleStatus = null;
   st.obstacleAt = 0;
   st.controlStatus = null;
@@ -922,6 +939,7 @@ function resetNavigation() {
     for (const value of values) value.textContent = "—";
   }
   document.getElementById("dDiagnostics").textContent = "等待固件诊断数据";
+  document.getElementById("dPlanStack").textContent = "等待规划栈数据";
   updateNavigation();
   updateMission();
   updateOriginStatus();
@@ -1086,6 +1104,7 @@ function updateDriveStatus(now = performance.now()) {
   }
   const fresh = now - st.driveAt <= STATUS_STALE_MS;
   const imu = now - st.imuAt <= 3000 ? st.imuDiagnostics : null;
+  const i2c = now - st.i2cAt <= 3000 ? st.i2cDiagnostics : null;
   const recovering = fresh && [8, 10].includes(status.fault) &&
                      status.run === st.nav?.run && obstacleRecoveryActive(now);
   const missionTimeout = status.fault === 1 && st.nav?.state === 4 && status.run === st.nav.run &&
@@ -1110,9 +1129,14 @@ function updateDriveStatus(now = performance.now()) {
   }
   const lockNote = status.drive ? "" : "　台架版锁定电机输出，即使电机已接电也不会转动。";
   const imuNote = imu ? "　IMU 样本 " + (imu.ageMs < 0 ? "—" : imu.ageMs + " ms") +
-    " · 读失败 " + imu.errors + " · 总线等待超时 " + imu.mutexMisses + " · 恢复 " + imu.recoveries : "";
+    " · 读失败 " + imu.errors + (i2c ? "" : " · 总线等待超时 " + imu.mutexMisses) +
+    " · 恢复 " + imu.recoveries : "";
+  const oledNote = i2c ? "　OLED " + (st.oledSwitch?.enabled === 0 ? "写入关闭 · 已写 " + i2c[9] + " 块" :
+    i2c[8] ? "暂停" : "已写 " + i2c[9] + " 块") +
+    " · 写失败 " + i2c.slice(4, 8).reduce((total, count) => total + count, 0) : "";
   readings.textContent = "运行 " + status.run + "　编码器原始计数 L/R " + status.leftTicks + " / " +
-    status.rightTicks + "　驱动指令 PWM L/R (‰) " + status.leftPwm + " / " + status.rightPwm + lockNote + imuNote;
+    status.rightTicks + "　驱动指令 PWM L/R (‰) " + status.leftPwm + " / " + status.rightPwm +
+    lockNote + imuNote + oledNote;
   const tone = fresh && status.fault && !recovering ? " drive-fault" :
     !fresh || !status.drive || !status.imuReady || recovering ? " drive-warn" : " drive-ok";
   panel.className = "drive-status" + tone;
@@ -1220,6 +1244,52 @@ function acceptPart2(message) {
     updateNavigation(now);
     if (st.driveStatus) updateDriveStatus(now);
     setCommandAvailability();
+  } else if (message.kind === "Q") {
+    const [, ot1, ot2, straight, pivot, fixes, sum] = message.values;
+    st.speedAt = now;
+    document.getElementById("dSpeedLimits").textContent =
+      `自主限速 · OT1 直行 ${straight} mm/s（${ot1} mV） · OT2 原地转向 ${pivot}°/s（${ot2} mV）` +
+      ` · 转弯航向修正 ${fixes} 次，累计 ${(sum / 1000).toFixed(2)}°`;
+    recordRow("speed_limits", [...Array(CSV_SPEED_OFFSET).fill(""), ...message.values]);
+  } else if (message.kind === "U") {
+    const [, free, total, flags, fault] = message.values;
+    const tasks = ["无记录", "规划", "控制", "IMU", "雷达", "蓝牙接收", "蓝牙发送", "OLED", "其他"];
+    document.getElementById("dPlanStack").textContent =
+      `规划栈最小余量 ${free} / ${total} 字节 · 复位标志 0x${flags.toString(16)} · 上次栈溢出 ${tasks[fault]}`;
+    recordRow("plan_stack", [...Array(CSV_STACK_OFFSET).fill(""), ...message.values]);
+  } else if (message.kind === "K") {
+    const fields = Array(CSV_PLAN_OFFSET).fill("");
+    fields[CSV_BASE_FIELDS.indexOf("run")] = message.run;
+    const { boardMs, scans, current, next, wall, reason } = message;
+    const size = Part2Protocol.mazeSize;
+    const cell = n => n < 0 ? "—" : `(${n % size},${Math.floor(n / size)})`;
+    const description = {
+      start_turn_clearance: "转身净空不足", path_clearance: "车体通行净空不足",
+      local_route_unavailable: "未找到局部路线", local_route_outside_branch: "绕行超出分支",
+      wait_imu: "等待 IMU", wait_lidar: "等待雷达", wait_stationary_scan: "等待静止复扫",
+      wait_clear_rescan: "复核净空", route_queued: "已下发路线", goal_reached: "到达目标",
+      exit_rear_unobserved: "后方观测不足", exit_rear_blocked: "后方受阻",
+      exit_no_safe_pivot: "未找到安全掉头点", exit_track_unverified: "来路记录不足",
+      exit_retreat_queued: "出口短倒", exit_retreat_stopped: "出口短倒保护停车",
+      exit_retreat_done: "出口短倒完成", exit_retreat_limit: "出口短倒已达上限，停车复扫",
+      paired_route_queued: "连续停点已规划", turn_map_rechecked: "雷达复核旧墙格，停车复扫",
+      turn_verified_queued: "净空复核通过，低速转向", turn_lidar_unverified: "转向区域观测不足",
+      turn_rear_unobserved: "后方观测不足，禁止倒车", turn_rear_blocked: "后方受阻，禁止倒车",
+      turn_track_unverified: "来路记录不足，禁止倒车", turn_no_safe_pivot: "短倒后仍无安全转向位置",
+      turn_verify_retreat: "再次确认来路净空", turn_retreat_queued: "沿来路短倒让出转向空间",
+      turn_retreat_stopped: "短倒保护停车", turn_retreat_done: "短倒完成，复扫原分支",
+      turn_retreat_spent: "本段已短倒，停车复扫", turn_no_retreat: "当前路段不满足短倒条件",
+      turn_recovery_limit: "转向受阻，已停车，请检查车身周围",
+      route_recovery_limit: "路段持续受阻，已停车，请检查通道"
+    }[reason];
+    document.getElementById("dLastPlan").textContent =
+      `最近规划 · 任务 ${message.run} · 第 ${scans} 圈 · ${cell(current)} → ${cell(next)} · ` +
+      (wall < 0 ? "" : wall ? "格边已确认有墙 · " : "格边未确认有墙 · ") +
+      (description ? `${description}（${reason}）` : reason);
+    fields.push(boardMs, scans, current % size, Math.floor(current / size),
+                next < 0 ? "" : next % size, next < 0 ? "" : Math.floor(next / size),
+                wall < 0 ? "" : wall, reason);
+    recordRow("plan_diagnostic", fields);
   } else if (message.kind === "G") {
     const { size, originMm, cellMm, row, cells } = message;
     const map = st.ogm;
@@ -1258,6 +1328,20 @@ function acceptPart2(message) {
   } else if (message.kind === "I") {
     st.imuDiagnostics = message;
     st.imuAt = now;
+    updateDriveStatus(now);
+  } else if (message.kind === "F") {
+    const previous = st.oledSwitch;
+    st.oledSwitch = message.oledSwitch ?? null;
+    st.i2cDiagnostics = message.values;
+    st.i2cAt = now;
+    const fields = [...Array(CSV_I2C_OFFSET).fill(""), ...message.values];
+    recordRow("i2c", fields);
+    if (st.oledSwitch && previous && st.oledSwitch.count !== previous.count && st.oledSwitch.count !== 0) {
+      recordRow("oled_switch", fields);
+    }
+    if (st.oledPending && st.oledSwitch?.enabled === st.oledPending.enabled &&
+        st.oledSwitch.count !== st.oledPending.count) st.oledPending = null;
+    updateOledControl(now);
     updateDriveStatus(now);
   } else if (message.kind === "A") {
     st.driveStatus = message;
@@ -1333,6 +1417,22 @@ function setCommandAvailability() {
   document.getElementById("btnHome").disabled = !amr || !!st.originPending;
   document.getElementById("btnStop").disabled = !available;
   document.getElementById("btnConnect").disabled = connecting;
+  updateOledControl();
+}
+
+function updateOledControl(now = performance.now()) {
+  if (st.oledPending && now - st.oledPending.sentAt > 3000) {
+    st.oledPending = null;
+    document.getElementById("dCmd").textContent = "未收到板端 OLED 切换确认";
+  }
+  const button = document.getElementById("btnOledWrite");
+  const oled = now - st.i2cAt <= 2500 ? st.oledSwitch : null;
+  const stopped = now - st.driveAt <= 1000 && st.driveStatus?.leftPwm === 0 && st.driveStatus.rightPwm === 0 &&
+                  [0, 2, 3].includes(st.nav?.state) && ![1, 2, 3, 7, MISSION_RECOVERING].includes(st.mission?.state);
+  button.disabled = !st.connected || !btWrite || st.sim || sending || !!st.oledPending || !oled?.allowed || !stopped;
+  button.textContent = st.oledPending ? "等待 OLED 切换确认" : !oled ? "OLED 写入" :
+                       oled.enabled ? "关闭 OLED 写入" : "开启 OLED 写入";
+  button.title = oled ? "仅在零 PWM 待命时切换" : "等待支持 OLED 开关的固件状态";
 }
 
 async function sendCommand(line) {
@@ -1528,6 +1628,11 @@ function updateHud() {
 function loop() {
   try {
     expireOriginRequest();
+    if (st.speedAt != null && performance.now() - st.speedAt > 3000) {
+      st.speedAt = null;
+      document.getElementById("dSpeedLimits").textContent = "旋钮限速遥测已过期";
+    }
+    if (st.oledSwitch || st.oledPending) updateOledControl();
     updateNavigation();
     if (st.mission && performance.now() - st.missionAt > 3000 &&
         !document.getElementById("dMission").textContent.includes("遥测已过期")) {
@@ -1621,6 +1726,17 @@ document.getElementById("btnHome").onclick = () => {
 };
 document.getElementById("btnMode").onclick = () => sendCommand("MODE\r\n");
 document.getElementById("btnStop").onclick = () => sendCommand("STOP\r\n");
+document.getElementById("btnOledWrite").onclick = async () => {
+  updateOledControl();
+  if (document.getElementById("btnOledWrite").disabled) return;
+  const { enabled, count } = st.oledSwitch;
+  const request = { enabled: enabled ? 0 : 1, count, sentAt: performance.now() };
+  st.oledPending = request;
+  if (!(await sendCommand(`OLED ${request.enabled}\r\n`)) && st.oledPending === request) {
+    st.oledPending = null;
+    updateOledControl();
+  }
+};
 for (const id of ["goalX", "goalY"]) {
   document.getElementById(id).addEventListener("input", () => { st.draftGoal = null; });
 }

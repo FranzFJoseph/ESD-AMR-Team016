@@ -93,6 +93,38 @@ static void test_mapping(void)
     assert(AmrMapCell(&map, -1, 0) == AMR_CELL_OCCUPIED);
 }
 
+static void test_nearby_return_slows_wall_clearing(void)
+{
+    AmrMapReset(&map);
+    NavPose pose = {0.0f, -0.015f, 0.0f};
+    AmrScan scan = {0};
+    /* The side bins make a valid scan without casting through the tested wall. */
+    for (unsigned i = 36u; i <= 108u; ++i) scan.distance_mm[i] = 2000;
+    scan.distance_mm[0] = 800;
+    for (unsigned i = 0; i < 3u; ++i) {
+        assert(AmrMapUpdate(&map, &scan, &pose, false, 0.0f, 0.0f, 0.0f));
+    }
+    assert(cell_at(0.824f, pose.y_m) == AMR_CELL_OCCUPIED);
+
+    scan.distance_mm[0] = 870;
+    for (unsigned i = 0; i < 9u; ++i) {
+        assert(AmrMapUpdate(&map, &scan, &pose, false, 0.0f, 0.0f, 0.0f));
+        assert(cell_at(0.824f, pose.y_m) == AMR_CELL_OCCUPIED);
+    }
+    assert(cell_at(0.894f, pose.y_m) == AMR_CELL_OCCUPIED);
+
+    /* A separate ray clearly traverses the old cell, even with a near hit present. */
+    scan.distance_mm[1] = 1000;
+    assert(AmrMapUpdate(&map, &scan, &pose, false, 0.0f, 0.0f, 0.0f));
+    int col, row;
+    assert(AmrMapWorldToCell(0.824f, pose.y_m, &col, &row));
+    assert(map.evidence[row * AMR_MAP_SIZE + col] == 1);
+    for (unsigned i = 0; i < 2u; ++i) {
+        assert(AmrMapUpdate(&map, &scan, &pose, false, 0.0f, 0.0f, 0.0f));
+    }
+    assert(cell_at(0.824f, pose.y_m) == AMR_CELL_FREE);
+}
+
 static void test_icp(void)
 {
     AmrMapReset(&map);
@@ -226,11 +258,79 @@ static void test_pivot_yaw_slip_is_pulled_onto_the_wall(void)
     assert(cell_at(1.29f, actual.y_m) == AMR_CELL_OCCUPIED);
 }
 
+static void test_turn_correction_survives_the_next_sweep(float sign)
+{
+    AmrMapReset(&map);
+    map.heading_anchored = true;
+    /* The odometry origin is far from the axle. Sweep across the +/-pi seam. */
+    NavPose odom = {2.42f, 2.67f, sign * 2.97f};
+    NavPose actual = {0.05f, 0.04f, sign * 3.04f};
+    NavTransform tf = NavAlignPose(odom, actual);
+    const NavTransform before = tf;
+    AmrScan scan = room_scan(actual);
+    assert(AmrMapUpdateOdom(&map, &scan, odom, &tf, false, 0, 0, 0));
+    actual.yaw_rad += sign * .20f;
+    odom.yaw_rad = remainderf(odom.yaw_rad + sign * .25f, TWO_PI);
+    scan = room_sweep(actual, (NavPoint){0}, sign * .12f);
+    assert(AmrMapUpdateOdom(&map, &scan, odom, &tf, true, 0, 0, sign * .12f));
+    assert(map.icp_accepted == 1u && sign * map.icp_rotation_rad < -.03f);
+    const NavPose pivot = NavMapPose(odom, tf);
+    assert(hypotf(pivot.x_m - actual.x_m, pivot.y_m - actual.y_m) < .00001f);
+    const float yaw = tf.yaw_rad;
+    scan = room_scan(actual);
+    for (int i = 0; i < 5; ++i)
+        assert(AmrMapUpdateOdom(&map, &scan, odom, &tf, false, 0, 0, 0));
+    assert(tf.yaw_rad == yaw);
+    const AmrScan missing = {0};
+    assert(!AmrMapUpdateOdom(&map, &missing, odom, &tf, true, 0, 0, .11f));
+    assert(tf.yaw_rad == yaw);
+    /* Project one metre without further ICP. The previous anchored transform
+     * discarded all pivot yaw, which in this case left the old rotation. */
+    NavPose ahead = odom;
+    ahead.x_m += cosf(odom.yaw_rad);
+    ahead.y_m += sinf(odom.yaw_rad);
+    const NavPose old = NavMapPose(ahead, before), corrected = NavMapPose(ahead, tf);
+    const float c = cosf(actual.yaw_rad), s = sinf(actual.yaw_rad);
+    const float e0 = fabsf(c * (old.y_m - actual.y_m) - s * (old.x_m - actual.x_m));
+    const float e1 = fabsf(c * (corrected.y_m - actual.y_m) - s * (corrected.x_m - actual.x_m));
+    printf("pivot %+.0f: projected cross-track at 1m %.2f -> %.2f mm\n", sign, 1000*e0, 1000*e1);
+    assert(e0 > .049f && e1 < .012f);
+    /* A subsequent real straight scan must retain the corrected rotation. */
+    const float dx = .02f*cosf(odom.yaw_rad), dy = .02f*sinf(odom.yaw_rad);
+    odom.x_m += dx; odom.y_m += dy;
+    actual.x_m += .02f*c; actual.y_m += .02f*s;
+    scan = room_sweep(actual, (NavPoint){.02f*c,.02f*s}, 0);
+    assert(AmrMapUpdateOdom(&map,&scan,odom,&tf,true,dx,dy,0));
+    assert(tf.yaw_rad == yaw);
+}
+
+static void test_short_arc_collects_small_slip(void)
+{
+    AmrMapReset(&map);
+    map.heading_anchored = true;
+    NavPose actual = {0.05f,0.04f,1.30f}, odom = actual;
+    NavTransform tf = {0};
+    AmrScan scan = room_scan(actual);
+    assert(AmrMapUpdateOdom(&map,&scan,odom,&tf,false,0,0,0));
+    for (int i=0; i<3; ++i) {
+        actual.yaw_rad += .108f;
+        odom.yaw_rad += .12f;
+        scan = room_sweep(actual,(NavPoint){0},.108f);
+        assert(AmrMapUpdateOdom(&map,&scan,odom,&tf,true,0,0,.12f));
+    }
+    assert(map.icp_accepted > 0u);
+    assert(fabsf(NavMapPose(odom,tf).yaw_rad-actual.yaw_rad) < .0175f);
+}
+
 int main(void)
 {
+    test_turn_correction_survives_the_next_sweep(1.0f);
+    test_turn_correction_survives_the_next_sweep(-1.0f);
+    test_short_arc_collects_small_slip();
     test_rear_tail_return_is_not_mapped();
     test_facing_wall_is_not_pulled_onto_the_crossing_border();
     test_mapping();
+    test_nearby_return_slows_wall_clearing();
     test_icp();
     test_scan_rejection_and_boundary();
     test_stationary_scan_preserves_pose();

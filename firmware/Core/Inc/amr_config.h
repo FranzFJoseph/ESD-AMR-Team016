@@ -15,10 +15,9 @@
 #define AMR_EXIT_Y_MM (3 * AMR_MAZE_CELL_MM)
 #endif
 
-/* The approaching return in the 2026-12-02 forward-drive log was near 173°.
- * This is the raw scanner bearing of the motor-confirmed chassis front. */
+/* Raw chassis front from the stationary parallel-wall check on 2026-12-11. */
 #ifndef PART2_LIDAR_FRONT_Q6
-#define PART2_LIDAR_FRONT_Q6 (173u * 64u)
+#define PART2_LIDAR_FRONT_Q6 (180u * 64u)
 #endif
 
 /* Independent of heading. Keep margin over the 310 mm return reported during contact. */
@@ -72,6 +71,31 @@
 #define AMR_ADC_KEY_WINDOW 120u
 
 #define AMR_WHEEL_LIMIT_MPS 0.25f
+/* Manual motor cap above is unchanged. OT1/OT2 govern autonomous motion. */
+#define AMR_AUTO_MIN_MM_S 120u
+#define AMR_AUTO_MAX_MM_S 300u
+/* OT1 on this car measured about 1..635 mV at the two physical stops.
+ * Leave a small plateau at each end. OT2 retains its independent scale. */
+#define AMR_OT1_LOW_MV 5u
+#define AMR_OT1_HIGH_MV 625u
+#if AMR_OT1_HIGH_MV <= AMR_OT1_LOW_MV || AMR_OT1_HIGH_MV > 3300u
+#error "Invalid OT1 calibration range"
+#endif
+#define AMR_AUTO_MIN_DEG_S 60u
+#define AMR_AUTO_MAX_DEG_S 85u
+#define AMR_PWM_RISE_PER_S 2.0f
+
+#define AMR_REVERSE_DISTANCE_MM 90
+#define AMR_REVERSE_MARGIN_MM 25
+#define AMR_REVERSE_SPEED_MPS 0.055f
+#define AMR_REVERSE_TIMEOUT_US 3000000u
+
+/* Restored 2026-12-11: the SSD1306 panel on the OLED carrier (I2C1 0x3C) was
+ * compiled out for the last runs. The driver and the page renderer were never
+ * removed, so bringing it back is a switch plus the key scan in main.c. */
+#ifndef AMR_ENABLE_OLED
+#define AMR_ENABLE_OLED 1
+#endif
 
 /* Live lidar braking and the encoder-stall abort are off. The planner still
  * avoids cells already marked occupied. Set either macro to 1 to restore it. */

@@ -65,14 +65,21 @@ bool NavUpdatePose(NavPose *pose, float left_delta_m, float right_delta_m,
                    float wheelbase_m, float imu_yaw_rad, bool imu_valid);
 
 void NavResetTracker(NavTracker *tracker);
+typedef struct {
+    uint16_t straight_mm_s, pivot_deg_s;
+} NavSpeedLimits;
+NavSpeedLimits NavSpeedFromPots(uint16_t ot1_mv, uint16_t ot2_mv);
+NavTrackStatus NavTrackDrive(NavTracker *tracker, const NavPath *path,
+                             const NavPose *pose, float wheelbase_m, float dt_s,
+                             const NavSpeedLimits *limits, float *left_mps, float *right_mps);
 /* Track the active segment and pivot in place for large heading changes. */
 NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
                            const NavPose *pose, float wheelbase_m, float dt_s,
                            float *left_mps, float *right_mps);
 
 void NavResetPid(NavPid *pid);
-/* A zero target returns zero effort immediately. Nonzero duty is in [-1, 1]. */
-float NavMotorStep(NavPid *pid, float target_mps, float actual_mps, float dt_s);
+/* Limit duty increases from the last applied output. A zero target stops immediately. */
+float NavMotorStep(NavPid *pid, float target_mps, float actual_mps, float dt_s, float applied_duty);
 
 typedef enum {
     NAV_MOTION_IDLE, NAV_MOTION_FORWARD, NAV_MOTION_REVERSE, NAV_MOTION_LEFT, NAV_MOTION_RIGHT
@@ -91,7 +98,9 @@ typedef struct {
     uint32_t scan_tick;
     NavLidarHit nearest;
     NavLidarHit hazards[LIDAR_ZONE_COUNT];
+    NavLidarHit reverse_obstacle;
     uint8_t direction_coverage;
+    uint8_t reverse_coverage;
     bool ready;
 } NavLidarStatus;
 
@@ -122,5 +131,28 @@ bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_
 bool NavLidarFresh(const NavLidarStatus *status, uint32_t tick_ms);
 bool NavLidarDirectionObserved(const NavLidarStatus *status, NavMotion motion);
 NavLidarHit NavLidarHazard(const NavLidarStatus *status, NavMotion motion);
+
+/* A recent full sweep must see through the left, centre and right of the
+ * rear swept corridor. Returns from inside the chassis do not grant coverage. */
+bool NavReverseObserved(const NavLidarStatus *status, uint32_t tick_ms);
+
+#define NAV_REVERSE_HISTORY_SAMPLES 128u
+typedef struct {
+    NavPose samples[NAV_REVERSE_HISTORY_SAMPLES];
+    uint8_t count, next;
+} NavReverseHistory;
+
+/* Remember the driven approach in the encoder odometry frame. */
+void NavReverseHistoryRecord(NavReverseHistory *history, const NavPose *pose);
+bool NavReverseHistoryCovers(const NavReverseHistory *history, const NavPose *pose);
+/* For successive, separately checked exit retreats, find the current position
+ * on the original approach without recording the reverse movement as evidence. */
+bool NavReverseHistorySpan(const NavReverseHistory *history, const NavPose *pose,
+                           float distance, bool rejoin);
+
+NavPoint NavReverseEnd(const NavPose *pose);
+float NavReverseRemaining(const NavPose *origin, const NavPose *pose);
+NavTrackStatus NavReverseStep(const NavPose *origin, const NavPose *pose,
+                              float *left_mps, float *right_mps);
 
 #endif

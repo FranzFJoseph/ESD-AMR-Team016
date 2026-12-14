@@ -86,7 +86,7 @@ test("teacher grid commands use cell centres and origin ACK validates indices an
   assert.equal(originCommand("4", "4", "270"), "ORIGIN 4 4 270\r\n");
   assert.equal(mazeExitCommand("2", "3"), "EXIT 1.354 2.031\r\n");
   assert.equal(mazeExitCommand("0", "0"), "EXIT 0 0\r\n");
-  assert.equal(mazeExitCommand("4", "4"), "EXIT 2.8 2.8\r\n");
+  assert.equal(mazeExitCommand("4", "4"), "EXIT 2.708 2.708\r\n");
   assert.throws(() => originCommand("0", "1", "45"));
   assert.throws(() => originCommand("0\nSTOP", "1", "90"));
   assert.throws(() => mazeExitCommand("-1", "4"));
@@ -194,7 +194,7 @@ test("mission dashboard draws mapped rows and replaces obsolete waypoints", () =
   assert.equal(run("st.waypoints.has(4)"), false);
   assert.equal(run("st.waypoints.get(0).x"), 1);
   setTime(3200);
-  run("updateMission();");
+  run("feedLine('U 3100 4300 8192 14 0'); updateMission();");
   assert.match(text("dMission"), /遥测已过期/);
   run("feedLine('M 0 0 1 0 -700 1400 0 0 2 0 0 0 0');");
   assert.equal(run("st.ogm"), null);
@@ -351,6 +351,91 @@ test("control telemetry keeps signed wheel speeds, headings and bias in raw unit
   assert.equal(parse("C 1 0.1 0 0 0 0 0 0 0"), null);
 });
 
+test("planner diagnostic packets validate cells and are appended to the downloaded CSV", async () => {
+  const north = "K 17 65552 920 18 23 0 local_route_outside_branch";
+  const confirmed = "K 17 65672 921 18 23 1 wall_confirmed";
+  const unselected = "K 17 66000 925 18 -1 -1 wait_stationary_scan";
+  assert.deepEqual(parse(north), {
+    kind: "K", run: 17, boardMs: 65552, scans: 920, current: 18, next: 23, wall: 0,
+    reason: "local_route_outside_branch",
+  });
+  for (const packet of ["K 17 0 1 25 23 0 no_branch", "K 17 0 1 18 -1 0 no_branch",
+                        "K 17 0 1 18 23 -1 wall_confirmed", "K 17 -1 1 18 23 0 wait_map",
+                        "K 17 0 1 18 23 0", "K 17 0 1 18 23 0 bad,reason"]) {
+    assert.equal(parse(packet), null);
+  }
+  const { run, downloads } = dashboard();
+  run("document.getElementById('btnRec').click();");
+  run(`const receive = Part2Protocol.lineReceiver(feedLine);
+       receive(${JSON.stringify(north.slice(0, 22))});
+       receive(${JSON.stringify(north.slice(22) + "\r\n" + confirmed + "\r\n")});
+       receive(${JSON.stringify(unselected + "\r\n")});
+       document.getElementById('btnRec').click();`);
+  const [header, ...rows] = (await downloads[0].text()).trim().split("\n").map(row => row.split(","));
+  const fields = ["plan_board_ms", "plan_scans", "plan_current_x", "plan_current_y",
+                  "plan_next_x", "plan_next_y", "plan_wall_confirmed", "plan_reason"];
+  const offset = header.indexOf("plan_board_ms");
+  assert.deepEqual(header.slice(offset, offset + fields.length), fields);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0][header.indexOf("run")], "17");
+  for (const row of rows) {
+    assert.equal(row.length, header.length);
+    assert.equal(row[2], "plan_diagnostic");
+  }
+  assert.deepEqual(rows.map(row => row.slice(offset, offset + fields.length)), [
+    ["65552", "920", "3", "3", "3", "4", "0", "local_route_outside_branch"],
+    ["65672", "921", "3", "3", "3", "4", "1", "wall_confirmed"],
+    ["66000", "925", "3", "3", "", "", "", "wait_stationary_scan"],
+  ]);
+});
+
+test("corner recovery and terminal refusal are visible and logged", async () => {
+  const { run, text, downloads } = dashboard();
+  run("document.getElementById('btnRec').click();");
+  const cases = [["paired_route_queued","连续停点"],["turn_map_rechecked","复核旧墙格"],
+                 ["turn_verified_queued","低速转向"],["turn_retreat_queued","沿来路短倒"],
+                 ["turn_rear_unobserved","禁止倒车"],["turn_recovery_limit","已停车"]];
+  for (const [reason, label] of cases) {
+    run("feedLine('K 1 2400 651 13 12 0 " + reason + "');");
+    assert.ok(text("dLastPlan").includes(label));
+  }
+  run("document.getElementById('btnRec').click();");
+  const [header,...rows] = (await downloads[0].text()).trim().split("\n").map(line => line.split(","));
+  assert.deepEqual(rows.map(row => row[header.indexOf("plan_reason")]), cases.map(c => c[0]));
+});
+
+test("autonomous pots, committed yaw and last planner rejection are visible without CSV", async () => {
+  const { run, text, downloads } = dashboard();
+  for (const bad of ["Q 1 0 0 120 60 0", "Q 1 3301 0 120 60 0 0",
+                     "Q 1 0 0 301 60 0 0", "Q 1 0 0 120 86 0 0"])
+    assert.equal(parse(bad), null);
+  run("feedLine('Q 2000 209 348 131 63 2 -1250'); feedLine('K 17 2000 22 24 23 0 start_turn_clearance');");
+  assert.match(text("dSpeedLimits"), /OT1 直行 131.*OT2 原地转向 63.*2 次.*-1.25°/);
+  assert.match(text("dLastPlan"), /\(4,4\) → \(3,4\).*转身净空不足/);
+  run("document.getElementById('btnRec').click(); feedLine('Q 2400 1650 1650 210 73 3 1780'); document.getElementById('btnRec').click();");
+  const [header, row] = (await downloads[0].text()).trim().split("\n").map(line => line.split(","));
+  assert.equal(row[2], "speed_limits");
+  assert.equal(row.length, header.length);
+  assert.deepEqual(row.slice(header.indexOf("speed_board_ms")), ["2400","1650","1650","210","73","3","1780"]);
+  run("resetNavigation();");
+  assert.equal(text("dLastPlan"), "");
+  assert.match(text("dSpeedLimits"), /等待/);
+});
+
+test("plan stack minimum, reset and overflow reach the dashboard and CSV", async () => {
+  for (const bad of ["U 1 8193 8192 4 0", "U 1 2 3 4 9", "U 1 -1 8192 0 0", "U 1 3 4 5"])
+    assert.equal(parse(bad), null);
+  const { run, text, downloads } = dashboard();
+  run("document.getElementById('btnRec').click(); feedLine('U 42500 3728 8192 4 1'); document.getElementById('btnRec').click();");
+  assert.match(text("dPlanStack"), /3728 \/ 8192.*0x4.*上次栈溢出 规划/);
+  const [header, row] = (await downloads[0].text()).trim().split("\n").map(line => line.split(","));
+  assert.equal(row.length, header.length);
+  assert.equal(row[2], "plan_stack");
+  assert.equal(row[header.indexOf("plan_stack_min_free_bytes")], "3728");
+  const offset = header.indexOf("stack_board_ms");
+  assert.deepEqual(row.slice(offset, offset + 5), ["42500", "3728", "8192", "4", "1"]);
+});
+
 test("control dashboard matches runs, marks brake output, expires data, and records CSV", () => {
   const { run, text, setTime } = dashboard();
   run("st.rec=true; feedLine('N 17 1 0 1400 1 14'); feedLine('A 17 1 0 1 50 50 0 0');");
@@ -364,14 +449,20 @@ test("control dashboard matches runs, marks brake output, expires data, and reco
   assert.match(text("dControlReadings"), /主动制动，电桥双输入高电平/);
   const rows = run("st.recRows.map(row=>row.split(','))");
   const sample = rows.find(row => row[2] === "control" && row[6] === "17");
-  assert.deepEqual(Array.from(sample.slice(-8)), ["0", "0", "42", "-17", "903", "899", "-123", "1"]);
-  assert.equal(sample.length, 46);
+  assert.deepEqual(Array.from(sample.slice(run("3 + CSV_CONTROL_OFFSET"), run("3 + CSV_I2C_OFFSET"))),
+    ["0", "0", "42", "-17", "903", "899", "-123", "1"]);
+  assert.equal(sample.length, run("CSV_HEADER.length"));
   run("feedLine('N 18 1 700 700 0 14');");
   assert.match(text("dControlReadings"), /等待本次行驶/);
   run("feedLine('C 18 140 160 138 159 900 902 12 0');");
   assert.match(text("dControlReadings"), /目标 140 \/ 160/);
   assert.doesNotMatch(text("dDriveReadings"), /主动制动/);
-  setTime(4000);
+  // Control frames allow 6 s from the last C at 100 ms. U must not renew C.
+  setTime(6100);
+  run("updateControlStatus();");
+  assert.match(text("dControlReadings"), /目标 140 \/ 160/);
+  setTime(6101);
+  run("feedLine('U 6101 4300 8192 14 0');");
   run("updateControlStatus(); updateDriveStatus();");
   assert.match(text("dControlReadings"), /过期/);
   assert.doesNotMatch(text("dDriveReadings"), /主动制动/);
@@ -477,11 +568,12 @@ test("downloaded CSV maps every diagnostic and control value under its actual he
   run("feedLine('A 17 1 6 1 -123 456 -321 654');");
   run("feedLine('O 1 0 344 247 11072 11520 2 11072');");
   run("feedLine('C 17 141 162 133 157 903 899 -123 1');");
+  run("feedLine('F 1 2 3 4 5 6 7 8 1 10 10001 12');");
   run("recordRow('command', [...Array(CSV_TASK_OFFSET).fill(''), 'GOTO 0 1.4']);");
   run("document.getElementById('btnRec').click();");
   assert.equal(downloads.length, 1);
   const [header, ...lines] = (await downloads[0].text()).trimEnd().split("\n").map(line => line.split(","));
-  assert.equal(header.length, 46);
+  assert.equal(header.length, 83);
   assert.equal(new Set(header).size, header.length);
   const rows = lines.map(values => {
     assert.equal(values.length, header.length);
@@ -511,10 +603,82 @@ test("downloaded CSV maps every diagnostic and control value under its actual he
     run: "17", right_pwm: "", lidar_fresh: "1", lidar_blocked: "0", nearest_mm: "344",
     stop_mm: "247", nearest_q6: "11072", stop_q6: "11520", motion: "2", front_q6: "11072", left_ref_mm_s: "",
   });
+  assert.deepEqual(selected("i2c", ["imu_nack", "imu_timeout", "imu_bus_busy", "imu_other_error",
+      "oled_nack", "oled_timeout", "oled_bus_busy", "oled_other_error", "oled_paused",
+      "oled_chunks_sent", "imu_sample_gap_max_us", "imu_bus_recoveries"]), {
+    imu_nack: "1", imu_timeout: "2", imu_bus_busy: "3", imu_other_error: "4",
+    oled_nack: "5", oled_timeout: "6", oled_bus_busy: "7", oled_other_error: "8",
+    oled_paused: "1", oled_chunks_sent: "10", imu_sample_gap_max_us: "10001", imu_bus_recoveries: "12",
+  });
   assert.equal(byKind("command").total, "");
   assert.equal(byKind("command").task_or_command, "GOTO 0 1.4");
   assert.equal(byKind("nav").total, "14");
   assert.equal(byKind("pose").x_m, "0.124");
+  assert.equal(byKind("i2c").oled_write_enabled, "");
+});
+
+test("I2C telemetry keeps OLED failures distinct and renders its paused state", () => {
+  const { run, text } = dashboard();
+  run("feedLine('A 17 1 0 1 50 50 0 0'); feedLine('I 2 2 3 0 0');");
+  run("feedLine('F 1 0 2 0 4 5 0 0 1 42 10002 0');");
+  assert.match(text("dDriveReadings"), /IMU 样本 2 ms · 读失败 3.*OLED 暂停 · 写失败 9/);
+  run("feedLine('F 1 0 2 0 4 5 0 0 0 43 10002 0');");
+  assert.match(text("dDriveReadings"), /OLED 已写 43 块 · 写失败 9/);
+  assert.equal(parse("F 1 0 2 0 4 5 0 0 2 42 10002 0"), null);
+  assert.equal(parse("F 1 0 2 0 4 5 0 0 1 42 10002 -1"), null);
+});
+
+test("OLED switch telemetry validates flags and keeps the board's event time and sample", () => {
+  const legacy = "F 1 0 2 0 4 5 0 0 0 43 10002 0";
+  assert.equal(parse(legacy).oledSwitch, undefined);
+  assert.equal(parse(legacy + " 0 1 3 1200"), null);
+  assert.equal(parse(legacy + " 2 1 3 1200 43"), null);
+  assert.equal(parse(legacy + " 0 1 3 -100 43"), null);
+  assert.deepEqual(parse(legacy + " 0 1 3 1200 43").oledSwitch,
+    { enabled: 0, allowed: 1, count: 3, boardMs: 1200, chunksAtSwitch: 43 });
+});
+
+test("OLED switch is gated by standby and logs only confirmed state changes in CSV", async () => {
+  const { run, text, downloads, setTime } = dashboard();
+  const writes = await run(`(async () => {
+    const writes = [];
+    st.connected = true;
+    btWrite = { properties: { writeWithoutResponse: true }, writeValueWithoutResponse: async bytes => {
+      writes.push(String.fromCharCode(...bytes).trim());
+    } };
+    const button = document.getElementById('btnOledWrite');
+    const sample = (chunks, enabled, allowed, count, ms, atSwitch) =>
+      feedLine('F 0 0 0 0 0 0 0 0 0 ' + chunks + ' 10000 0 ' +
+               [enabled, allowed, count, ms, atSwitch].join(' '));
+    feedLine('N 0 0 0 0 0 0');
+    feedLine('A 0 1 0 1 0 0 0 0');
+    await button.onclick(); // No supported firmware status yet.
+    sample(45, 1, 0, 0, 0, 0);
+    await button.onclick(); // Firmware veto despite zero PWM.
+    sample(45, 1, 1, 0, 0, 0);
+    feedLine('A 0 1 0 1 0 0 50 0');
+    await button.onclick(); // Previous permission is stale relative to the PWM.
+    feedLine('A 0 1 0 1 0 0 0 0');
+    document.getElementById('btnRec').click();
+    await button.onclick();
+    await button.onclick(); // Duplicate click while waiting for the board.
+    sample(46, 0, 1, 1, 1200, 46);
+    sample(46, 0, 1, 1, 1200, 46);
+    await button.onclick();
+    sample(49, 1, 1, 2, 3700, 46);
+    document.getElementById('btnRec').click();
+    return writes;
+  })()`);
+  assert.deepEqual(Array.from(writes), ["OLED 0", "OLED 1"]);
+  assert.equal(text("btnOledWrite"), "关闭 OLED 写入");
+  setTime(3200);
+  assert.equal(run("updateOledControl(); document.getElementById('btnOledWrite').disabled;"), true);
+  const [header, ...lines] = (await downloads[0].text()).split("\n").map(line => line.split(","));
+  const rows = lines.map(values => Object.fromEntries(header.map((field, index) => [field, values[index]])));
+  assert.deepEqual(rows.filter(row => row.kind === "oled_switch").map(row => [
+    row.oled_write_enabled, row.oled_switch_count, row.oled_switch_board_ms,
+    row.oled_chunks_at_switch, row.oled_chunks_sent,
+  ]), [["0", "1", "1200", "46", "46"], ["1", "2", "3700", "46", "49"]]);
 });
 
 test("a hit snaps along the wall the beam is facing", () => {

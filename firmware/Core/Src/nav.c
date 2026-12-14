@@ -26,6 +26,14 @@
 #define LIDAR_DIRECTION_BINS 3u
 #define LIDAR_DIRECTION_MASK ((1u << LIDAR_DIRECTION_BINS) - 1u)
 #define LIDAR_STALE_MS 300u
+#define REVERSE_STALE_MS 200u
+#define REVERSE_SCAN_BINS 5u
+#define REVERSE_SCAN_MASK ((1u << REVERSE_SCAN_BINS) - 1u)
+#define REVERSE_YAW_LIMIT_RAD 0.085f
+#define REVERSE_CROSS_TRACK_M 0.012f
+#define REVERSE_HISTORY_SPACING_M 0.005f
+#define REVERSE_HISTORY_GAP_M 0.025f
+#define REVERSE_HISTORY_END_TOLERANCE_M 0.010f
 
 unsigned NavBodyClearanceRadiusMm(void)
 {
@@ -122,8 +130,14 @@ bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_
     if (distance_mm <= (calibrated ? AMR_LIDAR_NEAR_STOP_MM : LIDAR_UNALIGNED_STOP_MM)) {
         lidar_mark_hazard(guard, LIDAR_NEAR, hit);
     }
-    /* Accepted below-range echoes contribute only to the closest hit and near guard. */
-    if (distance_mm < LIDAR_MIN_MM) return false;
+    if (distance_mm < LIDAR_MIN_MM) {
+        if (calibrated && NavLidarAngleDeltaQ6(NavLidarBodyAngleQ6(angle_q6, (uint16_t)front_q6),
+                                               NAV_LIDAR_FULL_TURN_Q6 / 2u) <= 45u * 64u) {
+            record_closest(&guard->sweep.reverse_obstacle, hit);
+            record_closest(&guard->status.reverse_obstacle, hit);
+        }
+        return false;
+    }
     if (guard->usable_returns < 3u) ++guard->usable_returns;
     if (!calibrated) return true;
 
@@ -147,18 +161,37 @@ bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_
     const float corridor_depth = AMR_LIDAR_CORRIDOR_LENGTH_MM;
     const float corridor_width = AMR_LIDAR_CORRIDOR_HALF_WIDTH_MM;
     const float range_squared = (float)distance_mm * distance_mm;
-    if (range_squared <= fmaxf(corridor_depth * corridor_depth + corridor_width * corridor_width,
-                               body_limit * body_limit)) {
+    const bool near = range_squared <= fmaxf(corridor_depth * corridor_depth + corridor_width * corridor_width,
+                                             body_limit * body_limit);
+    if (near || (behind && gap <= 35u * 64u)) {
         const float bearing = (float)body_angle * (TWO_PI_F / NAV_LIDAR_FULL_TURN_Q6);
         const float forward = distance_mm * cosf(bearing);
         const float left = distance_mm * sinf(bearing);
-        if (fabsf(forward) <= corridor_depth && fabsf(left) <= corridor_width) {
+        if (near && fabsf(forward) <= corridor_depth && fabsf(left) <= corridor_width) {
             lidar_mark_hazard(guard, zone, hit);
         }
         const float axle_forward = forward + AMR_LIDAR_FORWARD_MM;
         const float axle_left = left - AMR_LIDAR_RIGHT_MM;
-        if (axle_forward * axle_forward + axle_left * axle_left <= turn_radius * turn_radius) {
+        if (near && axle_forward * axle_forward + axle_left * axle_left <= turn_radius * turn_radius) {
             lidar_mark_hazard(guard, LIDAR_NEAR, hit);
+        }
+        if (behind && axle_forward < 0.0f) {
+            const float depth = AMR_BODY_REAR_MM + AMR_REVERSE_DISTANCE_MM + AMR_REVERSE_MARGIN_MM;
+            const float width = AMR_BODY_HALF_WIDTH_MM + AMR_REVERSE_MARGIN_MM;
+            const bool inside_body = axle_forward > -(AMR_BODY_REAR_MM - 20) &&
+                                     fabsf(axle_left) < AMR_BODY_HALF_WIDTH_MM - 20;
+            if (!inside_body && -axle_forward <= depth && fabsf(axle_left) <= width) {
+                record_closest(&guard->sweep.reverse_obstacle, hit);
+                record_closest(&guard->status.reverse_obstacle, hit);
+            }
+            if (-axle_forward > depth) {
+                const float fraction = (depth + AMR_LIDAR_FORWARD_MM) / -forward;
+                const float cross = fraction * left - AMR_LIDAR_RIGHT_MM;
+                if (cross >= -width && cross < width) {
+                    const unsigned lane = (unsigned)((cross + width) * REVERSE_SCAN_BINS / (2.0f * width));
+                    if (lane < REVERSE_SCAN_BINS) guard->sweep.reverse_coverage |= (uint8_t)(1u << lane);
+                }
+            }
         }
     }
     return true;
@@ -167,6 +200,12 @@ bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_
 bool NavLidarFresh(const NavLidarStatus *status, uint32_t tick_ms)
 {
     return status->ready && tick_ms - status->scan_tick <= LIDAR_STALE_MS;
+}
+
+bool NavReverseObserved(const NavLidarStatus *status, uint32_t tick_ms)
+{
+    return status->ready && tick_ms - status->scan_tick <= REVERSE_STALE_MS &&
+           status->reverse_coverage == REVERSE_SCAN_MASK && status->reverse_obstacle.distance_mm == 0u;
 }
 
 bool NavLidarDirectionObserved(const NavLidarStatus *status, NavMotion motion)
@@ -319,15 +358,43 @@ static bool braking_waypoint(const NavPath *path, uint16_t index, NavPoint previ
     return ax * bx + ay * by < 0.85f * hypotf(ax, ay) * hypotf(bx, by);
 }
 
+static uint16_t pot_limit(uint16_t millivolts, unsigned min_mv, unsigned max_mv,
+                          unsigned low, unsigned high)
+{
+    if (millivolts > 3300u || millivolts <= min_mv) return (uint16_t)low;
+    if (millivolts >= max_mv) return (uint16_t)high;
+    const unsigned span = max_mv - min_mv;
+    return (uint16_t)(low + ((high - low) * (millivolts - min_mv) + span / 2u) / span);
+}
+
+NavSpeedLimits NavSpeedFromPots(uint16_t ot1_mv, uint16_t ot2_mv)
+{
+    return (NavSpeedLimits){
+        pot_limit(ot1_mv, AMR_OT1_LOW_MV, AMR_OT1_HIGH_MV, AMR_AUTO_MIN_MM_S, AMR_AUTO_MAX_MM_S),
+        pot_limit(ot2_mv, 0u, 3300u, AMR_AUTO_MIN_DEG_S, AMR_AUTO_MAX_DEG_S)
+    };
+}
+
 NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
                            const NavPose *pose, float wheelbase_m, float dt_s,
                            float *left_mps, float *right_mps)
+{
+    return NavTrackDrive(tracker, path, pose, wheelbase_m, dt_s, NULL, left_mps, right_mps);
+}
+
+NavTrackStatus NavTrackDrive(NavTracker *tracker, const NavPath *path,
+                             const NavPose *pose, float wheelbase_m, float dt_s,
+                             const NavSpeedLimits *limits, float *left_mps, float *right_mps)
 {
     if (left_mps == NULL || right_mps == NULL) {
         return NAV_TRACK_INVALID;
     }
     *left_mps = 0.0f;
     *right_mps = 0.0f;
+    if (limits && (limits->straight_mm_s < AMR_AUTO_MIN_MM_S ||
+                   limits->straight_mm_s > AMR_AUTO_MAX_MM_S ||
+                   limits->pivot_deg_s < AMR_AUTO_MIN_DEG_S ||
+                   limits->pivot_deg_s > AMR_AUTO_MAX_DEG_S)) return NAV_TRACK_INVALID;
     if (tracker == NULL || path == NULL || path->count == 0U ||
         path->count > NAV_MAX_WAYPOINTS || tracker->waypoint_index > path->count ||
         !valid_pose(pose) || !valid_elapsed(dt_s) ||
@@ -368,16 +435,29 @@ NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
         float yaw_error = angle_wrap(atan2f(aim_y, aim_x) - angle_wrap(pose->yaw_rad));
         tracker->turning = fabsf(yaw_error) > (tracker->turning ? PIVOT_EXIT_RAD : PIVOT_ENTER_RAD);
         float forward = 0.0f, turn;
+        float wheel_cap = MAX_WHEEL_MPS;
         if (tracker->turning) {
             /* Hold the turn direction through the ±pi wrap. */
             if (fabsf(yaw_error) >= PI_F - HALF_TURN_TIE_RAD) tracker->half_turn = true;
             if (fabsf(yaw_error) < 0.5f * PI_F) tracker->half_turn = false;
             if (tracker->half_turn && yaw_error < 0.0f) yaw_error += TWO_PI_F;
-            const float rate = clamp(3.0f * yaw_error, -MAX_PIVOT_RATE_RAD_S, MAX_PIVOT_RATE_RAD_S);
+            const float cap = limits ? limits->pivot_deg_s * (PI_F / 180.0f) : MAX_PIVOT_RATE_RAD_S;
+            const float rate = clamp(3.0f * yaw_error, -cap, cap);
             turn = rate * 0.5f * wheelbase_m;
         } else {
-            const float speed = braking_waypoint(path, index, start) ?
-                                fminf(MAX_LINEAR_MPS, BRAKING_GAIN_PER_S * distance) : MAX_LINEAR_MPS;
+            const bool braking = braking_waypoint(path, index, start);
+            float cruise = MAX_LINEAR_MPS;
+            if (limits) {
+                /* Reserve the extra 50 mm/s for aligned straights. Fade it
+                 * out before turns/stops and when correcting a heading error. */
+                const float requested = limits->straight_mm_s * 0.001f;
+                const float aligned = clamp((0.15f - fabsf(yaw_error)) / 0.10f, 0.0f, 1.0f);
+                const float room = braking ? clamp((distance - 0.20f) / 0.20f, 0.0f, 1.0f) : 1.0f;
+                cruise = fminf(requested, MAX_LINEAR_MPS) +
+                         fmaxf(0.0f, requested - MAX_LINEAR_MPS) * aligned * room;
+                wheel_cap = cruise;
+            }
+            const float speed = braking ? fminf(cruise, BRAKING_GAIN_PER_S * distance) : cruise;
             forward = speed * cosf(yaw_error);
             const float aim_distance = fmaxf(TRACK_MIN_STEER_DISTANCE_M, hypotf(aim_x, aim_y));
             const float steering = forward * wheelbase_m * sinf(yaw_error) / aim_distance;
@@ -386,7 +466,7 @@ NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
         const float left = forward - turn;
         const float right = forward + turn;
         const float peak = fmaxf(fabsf(left), fabsf(right));
-        const float scale = peak > MAX_WHEEL_MPS ? MAX_WHEEL_MPS / peak : 1.0f;
+        const float scale = peak > wheel_cap ? wheel_cap / peak : 1.0f;
         *left_mps = scale * left;
         *right_mps = scale * right;
         return NAV_TRACK_RUNNING;
@@ -394,13 +474,112 @@ NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
     return NAV_TRACK_ARRIVED;
 }
 
-float NavMotorStep(NavPid *pid, float target_mps, float actual_mps, float dt_s)
+void NavReverseHistoryRecord(NavReverseHistory *history, const NavPose *pose)
+{
+    if (!valid_pose(pose)) {
+        history->count = 0u;
+        return;
+    }
+    if (history->count != 0u) {
+        const unsigned last = (history->next + NAV_REVERSE_HISTORY_SAMPLES - 1u) % NAV_REVERSE_HISTORY_SAMPLES;
+        const float dx = pose->x_m - history->samples[last].x_m;
+        const float dy = pose->y_m - history->samples[last].y_m;
+        const float step_sq = dx * dx + dy * dy;
+        if (step_sq < REVERSE_HISTORY_SPACING_M * REVERSE_HISTORY_SPACING_M) return;
+        if (step_sq > REVERSE_HISTORY_GAP_M * REVERSE_HISTORY_GAP_M) history->count = 0u;
+    }
+    history->samples[history->next] = *pose;
+    history->next = (history->next + 1u) % NAV_REVERSE_HISTORY_SAMPLES;
+    if (history->count < NAV_REVERSE_HISTORY_SAMPLES) ++history->count;
+}
+
+bool NavReverseHistoryCovers(const NavReverseHistory *history, const NavPose *pose)
+{
+    return NavReverseHistorySpan(history, pose, 0.001f * AMR_REVERSE_DISTANCE_MM, false);
+}
+
+bool NavReverseHistorySpan(const NavReverseHistory *history, const NavPose *pose,
+                           float distance, bool rejoin)
+{
+    if (history->count == 0u || !valid_pose(pose) || !isfinite(distance) || distance <= 0.0f)
+        return false;
+    unsigned index = (history->next + NAV_REVERSE_HISTORY_SAMPLES - 1u) % NAV_REVERSE_HISTORY_SAMPLES;
+    const float c = cosf(pose->yaw_rad), s = sinf(pose->yaw_rad);
+    unsigned available = history->count;
+    if (rejoin) {
+        while (available > 1u) {
+            const NavPose at = history->samples[index];
+            if (c * (at.x_m - pose->x_m) + s * (at.y_m - pose->y_m) <= 0.0f) break;
+            index = (index + NAV_REVERSE_HISTORY_SAMPLES - 1u) % NAV_REVERSE_HISTORY_SAMPLES;
+            --available;
+        }
+    }
+    const NavPose last = history->samples[index];
+    const float dx = last.x_m - pose->x_m, dy = last.y_m - pose->y_m;
+    const float join = rejoin ? REVERSE_HISTORY_GAP_M : REVERSE_HISTORY_END_TOLERANCE_M;
+    if (dx * dx + dy * dy > join * join ||
+        fabsf(angle_wrap(last.yaw_rad - pose->yaw_rad)) > REVERSE_YAW_LIMIT_RAD) return false;
+
+    const float band = 0.001f * AMR_REVERSE_MARGIN_MM;
+    float previous_along = 0.0f, previous_across = 0.0f;
+    for (unsigned i = 0u; i < available; ++i) {
+        const NavPose sample = history->samples[index];
+        const float x = pose->x_m - sample.x_m, y = pose->y_m - sample.y_m;
+        const float along = c * x + s * y, across = c * y - s * x;
+        if (along < previous_along - 0.001f) return false;
+        if (along >= distance) {
+            const float fraction = (distance - previous_along) / (along - previous_along);
+            return fabsf(previous_across + fraction * (across - previous_across)) <= band;
+        }
+        if (fabsf(across) > band) return false;
+        previous_along = along;
+        previous_across = across;
+        index = (index + NAV_REVERSE_HISTORY_SAMPLES - 1u) % NAV_REVERSE_HISTORY_SAMPLES;
+    }
+    return false;
+}
+
+NavPoint NavReverseEnd(const NavPose *pose)
+{
+    const float distance = 0.001f * AMR_REVERSE_DISTANCE_MM;
+    return (NavPoint){pose->x_m - distance * cosf(pose->yaw_rad),
+                      pose->y_m - distance * sinf(pose->yaw_rad)};
+}
+
+float NavReverseRemaining(const NavPose *origin, const NavPose *pose)
+{
+    return 0.001f * AMR_REVERSE_DISTANCE_MM +
+           (pose->x_m - origin->x_m) * cosf(origin->yaw_rad) +
+           (pose->y_m - origin->y_m) * sinf(origin->yaw_rad);
+}
+
+NavTrackStatus NavReverseStep(const NavPose *origin, const NavPose *pose,
+                              float *left_mps, float *right_mps)
+{
+    *left_mps = *right_mps = 0.0f;
+    if (!valid_pose(origin) || !valid_pose(pose)) return NAV_TRACK_INVALID;
+    const float yaw = angle_wrap(pose->yaw_rad - origin->yaw_rad);
+    const float cross = (pose->y_m - origin->y_m) * cosf(origin->yaw_rad) -
+                        (pose->x_m - origin->x_m) * sinf(origin->yaw_rad);
+    const float remaining = NavReverseRemaining(origin, pose);
+    if (fabsf(yaw) > REVERSE_YAW_LIMIT_RAD || fabsf(cross) > REVERSE_CROSS_TRACK_M ||
+        remaining > 0.001f * AMR_REVERSE_DISTANCE_MM + 0.01f)
+        return NAV_TRACK_INVALID;
+    if (remaining <= 0.003f) return NAV_TRACK_ARRIVED;
+    const float speed = clamp(1.8f * remaining, 0.025f, AMR_REVERSE_SPEED_MPS);
+    const float steer = clamp(0.14f * yaw, -0.009f, 0.009f);
+    *left_mps = -fminf(AMR_REVERSE_SPEED_MPS, speed - steer);
+    *right_mps = -fminf(AMR_REVERSE_SPEED_MPS, speed + steer);
+    return NAV_TRACK_RUNNING;
+}
+
+float NavMotorStep(NavPid *pid, float target_mps, float actual_mps, float dt_s, float applied_duty)
 {
     if (pid == NULL) {
         return 0.0f;
     }
     if (!valid_elapsed(dt_s) || !isfinite(target_mps) || !isfinite(actual_mps) ||
-        fabsf(target_mps) < 0.001f) {
+        !isfinite(applied_duty) || fabsf(target_mps) < 0.001f || target_mps * applied_duty < 0.0f) {
         NavResetPid(pid);
         return 0.0f;
     }
@@ -408,7 +587,9 @@ float NavMotorStep(NavPid *pid, float target_mps, float actual_mps, float dt_s)
     const float target = clamp(target_mps, -MAX_WHEEL_MPS, MAX_WHEEL_MPS);
     const float error = target - actual_mps;
     const float feedforward = 1.8f * target + copysignf(0.08f, target);
-    const float lower = target > 0.0f ? 0.0f : -1.0f;
-    const float upper = target > 0.0f ? 1.0f : 0.0f;
+    /* Use the slew limit as the PID saturation bound to avoid integrator windup. */
+    const float ceiling = fminf(1.0f, fabsf(applied_duty) + AMR_PWM_RISE_PER_S * dt_s);
+    const float lower = target > 0.0f ? 0.0f : -ceiling;
+    const float upper = target > 0.0f ? ceiling : 0.0f;
     return pid_step(pid, error, dt_s, false, 1.1f, 2.2f, 0.012f, feedforward, lower, upper);
 }

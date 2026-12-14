@@ -337,13 +337,11 @@ static void build_clearance(const AmrMap *map)
     build_wall_gap(map);
 }
 
-static bool footprint_clear(const AmrMap *map, NavPoint at, int x, int y)
+static bool circle_clear(const AmrMap *map, NavPoint at, int x, int y, float radius, int extent)
 {
-    const float radius = 0.001f * footprint.radius_mm;
     if (at.x_m - radius < AMR_MAP_ORIGIN_M || at.x_m + radius >= AMR_MAP_LIMIT_M ||
         at.y_m - radius < AMR_MAP_ORIGIN_M || at.y_m + radius >= AMR_MAP_LIMIT_M) return false;
 
-    const int extent = footprint.hard_cells + 1;
     for (int row = y - extent; row <= y + extent; ++row) {
         for (int col = x - extent; col <= x + extent; ++col) {
             if (AmrMapCell(map, col, row) != AMR_CELL_OCCUPIED) continue;
@@ -351,6 +349,190 @@ static bool footprint_clear(const AmrMap *map, NavPoint at, int x, int y)
             const float x_gap = fmaxf(0.0f, fabsf(at.x_m - centre.x_m) - 0.5f * AMR_CELL_M);
             const float y_gap = fmaxf(0.0f, fabsf(at.y_m - centre.y_m) - 0.5f * AMR_CELL_M);
             if (x_gap * x_gap + y_gap * y_gap <= radius * radius) return false;
+        }
+    }
+    return true;
+}
+
+static bool footprint_clear(const AmrMap *map, NavPoint at, int x, int y)
+{
+    return circle_clear(map, at, x, y, 0.001f * footprint.radius_mm, footprint.hard_cells + 1);
+}
+
+bool AmrPlanSpinClear(const AmrMap *map, NavPoint point, float allowance_m)
+{
+    int x, y;
+    const float radius = 0.001f * NavBodyClearanceRadiusMm() + allowance_m;
+    return AmrMapWorldToCell(point.x_m, point.y_m, &x, &y) &&
+           circle_clear(map, point, x, y, radius, (int)ceilf(radius / AMR_CELL_M));
+}
+
+/* A live recheck never authorises a smaller rotation circle. Use a lower
+ * bound on axle range so even off-centre returns cannot slip inside it. */
+bool AmrPlanLiveTurnSafe(const AmrMap *map, uint32_t now)
+{
+    if (now - map->turn_tick > 200u) return false;
+    const float limit = (float)NavBodyClearanceRadiusMm() + 5.f;
+    const float offset = AMR_LIDAR_FORWARD_MM;
+    unsigned covered = 0u;
+    for (unsigned i = 0; i < AMR_SCAN_BINS; ++i) {
+        const unsigned range = map->turn_scan.distance_mm[i];
+        if (!range) continue;
+        const int rear_delta = (int)i - AMR_SCAN_BINS / 2;
+        /* A return well inside the rear of the chassis is not clearance
+         * evidence. Never use this shadow to erase a map obstruction. */
+        if (absolute(rear_delta) <= 45 * AMR_SCAN_BINS / 360 && range < 100u) continue;
+        if (range <= limit + offset) {
+            /* Distance is measured at the sensor, 24 mm ahead of the axle.
+             * The extra half bin gives the least favourable bearing. */
+            const int slope = i <= AMR_SCAN_BINS/2 ? (int)i : AMR_SCAN_BINS-(int)i;
+            const float angle = fminf(3.141592654f,(slope+.5f)*(6.283185307f/AMR_SCAN_BINS));
+            if (range*range + offset*offset + 2.f*range*offset*cosf(angle) <= limit*limit) return false;
+        }
+        ++covered;
+    }
+    return covered >= AMR_SCAN_BINS / 2;
+}
+
+/* Require a solid fan of beams past the farthest corner of the square.
+ * A dropout, a current hit or an occluded edge is not a free-space ray. */
+static bool observed_beyond(const AmrMap *map, const NavPose *pose, NavPoint cell)
+{
+    const NavPoint sensor = NavLidarOrigin(pose);
+    const float dx = cell.x_m - sensor.x_m, dy = cell.y_m - sensor.y_m;
+    const float distance = hypotf(dx,dy), half_diag = 0.707107f * AMR_CELL_M;
+    if (distance <= half_diag) return false;
+    const float step = 6.283185307f / AMR_SCAN_BINS;
+    const float bearing = remainderf(atan2f(dy,dx) - pose->yaw_rad, 6.283185307f);
+    const int centre = (int)lroundf(bearing / step);
+    const int span = (int)ceilf(asinf(half_diag / distance) / step) + 1;
+    const float far_mm = 1000.f * (distance + half_diag) + 10.f;
+    for (int j = centre - span; j <= centre + span; ++j) {
+        const int i = (j + AMR_SCAN_BINS) % AMR_SCAN_BINS;
+        if ((unsigned)absolute(i - AMR_SCAN_BINS/2) <= AMR_MAP_REAR_HALF_DEG * AMR_SCAN_BINS / 360 ||
+            map->turn_scan.distance_mm[i] <= far_mm) return false;
+    }
+    return true;
+}
+
+bool AmrPlanRecheckTurn(AmrMap *map, const NavPose *pose, uint32_t now, AmrTurnProof *proof)
+{
+    int x,y;
+    if (!AmrPlanLiveTurnSafe(map,now) ||
+        !AmrMapWorldToCell(pose->x_m,pose->y_m,&x,&y)) {
+        proof->consecutive = 0u;
+        return false;
+    }
+    const float radius = .001f * NavBodyClearanceRadiusMm();
+    const int extent = (int)ceilf(radius / AMR_CELL_M);
+    bool same = proof->consecutive && map->scans - proof->scan == 1u &&
+        map->turn_tick != proof->tick && map->turn_tick - proof->tick <= 200u &&
+        hypotf(pose->x_m-proof->pose.x_m,pose->y_m-proof->pose.y_m) <= .005f &&
+        fabsf(remainderf(pose->yaw_rad-proof->pose.yaw_rad,6.283185307f)) <= .025f;
+    unsigned count = 0u;
+    for (int row=y-extent;row<=y+extent;++row) {
+        for (int col=x-extent;col<=x+extent;++col) {
+            if (AmrMapCell(map,col,row) != AMR_CELL_OCCUPIED) continue;
+            const NavPoint at = AmrMapCellCenter(col,row);
+            const float dx = fmaxf(0.f,fabsf(at.x_m-pose->x_m) - .5f*AMR_CELL_M);
+            const float dy = fmaxf(0.f,fabsf(at.y_m-pose->y_m) - .5f*AMR_CELL_M);
+            if (dx*dx+dy*dy > radius*radius) continue;
+            if (row<0 || col<0 || row>=AMR_MAP_SIZE || col>=AMR_MAP_SIZE ||
+                count >= sizeof proof->cells / sizeof *proof->cells) goto blocked;
+            const unsigned at_index = cell_index(col,row);
+            const unsigned byte = at_index / 8u, bit = 1u << (at_index % 8u);
+            if (((map->maze_wall_mask[byte] | map->hit_mask[byte]) & bit) ||
+                !((map->free_mask[byte] | map->near_hit_free_mask[byte]) & bit) ||
+                !observed_beyond(map,pose,at)) goto blocked;
+            if (count >= proof->count || proof->cells[count] != at_index) same = false;
+            proof->cells[count++] = (uint16_t)at_index;
+        }
+    }
+    if (!count) goto blocked;
+    if (!same || count != proof->count) {
+        proof->pose = *pose;
+        proof->consecutive = 0u;
+    }
+    proof->scan = map->scans;
+    proof->tick = map->turn_tick;
+    proof->count = (uint8_t)count;
+    if (++proof->consecutive < 3u) return false;
+    /* Discard only contradicted, unconfirmed evidence. Normal map integration
+     * decides when the cells become free. The caller still replans twice. */
+    for (unsigned i=0;i<count;++i) map->evidence[proof->cells[i]] = 0;
+    proof->consecutive = 0u;
+    return true;
+blocked:
+    proof->consecutive = 0u;
+    return false;
+}
+
+bool AmrPlanProofStillClear(const AmrMap *map, const NavPose *pose, uint32_t now,
+                            const AmrTurnProof *proof)
+{
+    if (!proof->count || !AmrPlanLiveTurnSafe(map,now)) return false;
+    for (unsigned n=0; n<proof->count; ++n) {
+        const int i = proof->cells[n], x = i % AMR_MAP_SIZE, y = i / AMR_MAP_SIZE;
+        if (AmrMapCell(map,x,y) == AMR_CELL_OCCUPIED ||
+            !observed_beyond(map,pose,AmrMapCellCenter(x,y))) return false;
+    }
+    return true;
+}
+
+bool AmrPlanMotionClear(const AmrMap *map, const NavPose *pose, NavMotion motion)
+{
+    return (motion != NAV_MOTION_LEFT && motion != NAV_MOTION_RIGHT) ||
+           AmrPlanSpinClear(map, (NavPoint){pose->x_m, pose->y_m}, 0.0f);
+}
+
+const char *AmrPlanStartRejection(const AmrMap *map, const NavLidarStatus *scan,
+                                   const NavPose *pose, const NavPath *path, float track_m)
+{
+    NavTracker tracker = {0};
+    float left, right;
+    const NavTrackStatus result = NavTrackStep(&tracker, path, pose, track_m, 0.010f, &left, &right);
+    if (result != NAV_TRACK_RUNNING) return result == NAV_TRACK_ARRIVED ? NULL : "start_track_invalid";
+    const NavMotion motion = NavDriveMotion(left, right);
+    if (!AmrPlanMotionClear(map, pose, motion)) return "start_turn_clearance";
+#if AMR_ENABLE_LIDAR_ESTOP
+    if (NavLidarHazard(scan, motion).distance_mm != 0u) return "start_lidar_blocked";
+    if (!NavLidarDirectionObserved(scan, motion)) return "start_lidar_unobserved";
+#else
+    (void)scan;
+#endif
+    return NULL;
+}
+
+bool AmrPlanManeuverClear(const AmrMap *map, const NavPose *pose, NavPoint goal, float allowance_m)
+{
+    const NavPoint from = {pose->x_m, pose->y_m};
+    const float dx = goal.x_m - from.x_m, dy = goal.y_m - from.y_m;
+    const float travel = hypotf(dx, dy);
+    if (travel <= 0.001f) return false;
+    const float c = dx / travel, s = dy / travel;
+    /* Allow for steering into line even just below the controller's pivot threshold. */
+    if (c * cosf(pose->yaw_rad) + s * sinf(pose->yaw_rad) < 0.94f &&
+        !AmrPlanSpinClear(map, from, allowance_m)) return false;
+
+    const float front = 0.001f * (AMR_BODY_FORWARD_MM + AMR_BODY_MARGIN_MM) + allowance_m;
+    const float rear = 0.001f * (AMR_BODY_REAR_MM + AMR_BODY_MARGIN_MM) + allowance_m;
+    const float width = 0.001f * (AMR_BODY_HALF_WIDTH_MM + AMR_BODY_MARGIN_MM) + allowance_m;
+    const float x_extent = fabsf(c) * fmaxf(front, rear) + fabsf(s) * width;
+    const float y_extent = fabsf(s) * fmaxf(front, rear) + fabsf(c) * width;
+    int min_x, min_y, max_x, max_y;
+    if (!AmrMapWorldToCell(fminf(from.x_m, goal.x_m) - x_extent,
+                           fminf(from.y_m, goal.y_m) - y_extent, &min_x, &min_y) ||
+        !AmrMapWorldToCell(fmaxf(from.x_m, goal.x_m) + x_extent,
+                           fmaxf(from.y_m, goal.y_m) + y_extent, &max_x, &max_y)) return false;
+    const float half_cell = 0.5f * AMR_CELL_M * (fabsf(c) + fabsf(s));
+    for (int row = min_y; row <= max_y; ++row) {
+        for (int col = min_x; col <= max_x; ++col) {
+            if (AmrMapCell(map, col, row) != AMR_CELL_OCCUPIED) continue;
+            const NavPoint cell = AmrMapCellCenter(col, row);
+            const float x = cell.x_m - from.x_m, y = cell.y_m - from.y_m;
+            const float along = c * x + s * y, across = c * y - s * x;
+            if (along >= -rear - half_cell && along <= travel + front + half_cell &&
+                fabsf(across) <= width + half_cell) return false;
         }
     }
     return true;
@@ -425,13 +607,12 @@ static void center_route(const AmrMap *map, const NavPose *pose, NavPath *path,
                          const AmrPlanBlockedStep *blocked, uint8_t blocked_count);
 
 static bool segment_is_clear(const AmrMap *map, NavPoint from, NavPoint to,
-                             const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+                             const AmrPlanBlockedStep *blocked, uint8_t blocked_count,
+                             bool allow_unknown)
 {
     const NavPose pose = {from.x_m, from.y_m, 0.0f};
     const NavPath segment = {.count = 1u, .points = {to}};
-    /* Unknown cells are still drivable. Occupied cells and the body footprint
-     * are not, so a chord can cut a staircase without crossing a mapped wall. */
-    if (!path_is_clear(map, &pose, &segment, 0u, true)) return false;
+    if (!path_is_clear(map, &pose, &segment, 0u, allow_unknown)) return false;
     return blocked_count == 0u || AmrPlanPathAvoids(&pose, &segment, 0u, blocked, blocked_count);
 }
 
@@ -452,8 +633,7 @@ static bool line_keeps_gap(NavPoint from, NavPoint to)
     return true;
 }
 
-/* Long chords may be diagonal. They are kept only when they do not skim a wall.
- * The single step between corners always stays, so a narrow gap is still usable. */
+/* Thin out the grid corners along the axes before fitting corridor centrelines. */
 static bool shorten_path(const AmrMap *map, const NavPose *pose, unsigned raw_count,
                          const AmrPlanBlockedStep *blocked, uint8_t blocked_count, NavPath *path)
 {
@@ -468,11 +648,11 @@ static bool shorten_path(const AmrMap *map, const NavPose *pose, unsigned raw_co
                ((fabsf(smooth_raw[next].x_m - smooth_raw[anchor].x_m) > AXIS_SLACK_M &&
                  fabsf(smooth_raw[next].y_m - smooth_raw[anchor].y_m) > AXIS_SLACK_M) ||
                 !line_keeps_gap(smooth_raw[anchor], smooth_raw[next]) ||
-                !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count))) {
+                !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count, true))) {
             --next;
         }
         if (next == anchor + 1u &&
-            !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count)) {
+            !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count, true)) {
             return false;
         }
         if (kept == NAV_MAX_WAYPOINTS) return false;
@@ -488,6 +668,83 @@ static bool path_accepts_blocks(const NavPose *pose, const NavPath *path,
                                 const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
 {
     return blocked_count == 0u || AmrPlanPathAvoids(pose, path, 0u, blocked, blocked_count);
+}
+
+static bool reverses_along_axis(float out, float end, float side_out, float side_end)
+{
+    const float back = end - out;
+    const float tolerance = NAV_WAYPOINT_TOLERANCE_M;
+    return fabsf(side_out) <= AXIS_SLACK_M && fabsf(side_end) <= AXIS_SLACK_M &&
+           fabsf(side_end - side_out) <= AXIS_SLACK_M &&
+           ((out > tolerance && back < -tolerance) || (out < -tolerance && back > tolerance));
+}
+
+static bool same_point(NavPoint a, NavPoint b)
+{
+    return a.x_m == b.x_m && a.y_m == b.y_m;
+}
+
+static bool can_skip_retrace(const AmrMap *map, NavPoint from, NavPoint turn, NavPoint to,
+                             const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+{
+    const float out_x = turn.x_m - from.x_m, out_y = turn.y_m - from.y_m;
+    const float end_x = to.x_m - from.x_m, end_y = to.y_m - from.y_m;
+    if (!reverses_along_axis(out_x, end_x, out_y, end_y) &&
+        !reverses_along_axis(out_y, end_y, out_x, end_x)) return false;
+    /* A return to the same point adds no travel. Require observed free space
+     * for every other shortcut, even when the original route permits exploration. */
+    return segment_is_clear(map, from, to, blocked, blocked_count, same_point(from, to));
+}
+
+static void remove_local_retraces(const AmrMap *map, const NavPose *pose, NavPath *path,
+                                  const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+{
+    unsigned index = 0;
+    while (index + 1u < path->count) {
+        const NavPoint from = index == 0u ? (NavPoint){pose->x_m, pose->y_m} : path->points[index - 1u];
+        const NavPoint turn = path->points[index];
+        unsigned resume = index + 1u;
+        if (!can_skip_retrace(map, from, turn, path->points[resume], blocked, blocked_count)) {
+            /* Also cover an overshoot with a small sideways step before the return. */
+            const NavPoint step = path->points[resume];
+            if (resume + 1u >= path->count || hypotf(step.x_m - turn.x_m, step.y_m - turn.y_m) > AXIS_SLACK_M ||
+                !can_skip_retrace(map, from, turn, path->points[resume + 1u], blocked, blocked_count)) {
+                ++index;
+                continue;
+            }
+            ++resume;
+        }
+        /* Keep the later copy of a repeated waypoint, including a terminal goal. */
+        const unsigned first = index > 0u && same_point(from, path->points[resume]) ? index - 1u : index;
+        memmove(&path->points[first], &path->points[resume],
+                (path->count - resume) * sizeof path->points[0]);
+        path->count -= (uint16_t)(resume - first);
+        index = first > 2u ? first - 2u : 0u;
+    }
+}
+
+/* Collapse staircases after centring so the checked diagonals are the ones published. */
+static void shorten_observed_diagonals(const AmrMap *map, const NavPose *pose, NavPath *path,
+                                       const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+{
+    NavPoint from = {pose->x_m, pose->y_m};
+    unsigned kept = 0;
+    unsigned next = 0;
+    while (next < path->count) {
+        for (unsigned candidate = path->count - 1u; candidate > next; --candidate) {
+            const NavPoint to = path->points[candidate];
+            if (fabsf(to.x_m - from.x_m) > AXIS_SLACK_M &&
+                fabsf(to.y_m - from.y_m) > AXIS_SLACK_M &&
+                line_keeps_gap(from, to) &&
+                segment_is_clear(map, from, to, blocked, blocked_count, false)) {
+                next = candidate;
+                break;
+            }
+        }
+        from = path->points[next++];
+        path->points[kept++] = from;
+    }
+    path->count = (uint16_t)kept;
 }
 
 static void smooth_departure(const AmrMap *map, const NavPose *pose, NavPath *path,
@@ -532,6 +789,8 @@ static bool build_path(const AmrMap *map, NavPath *path, const NavPose *pose, un
     if (path->count != 0u && path_accepts_blocks(pose, path, blocked, blocked_count)) {
         smooth_departure(map, pose, path, blocked, blocked_count);
         center_route(map, pose, path, blocked, blocked_count);
+        remove_local_retraces(map, pose, path, blocked, blocked_count);
+        shorten_observed_diagonals(map, pose, path, blocked, blocked_count);
         return true;
     }
     path->count = 0u;
@@ -593,6 +852,7 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
         if (path_is_clear(map, pose, path, 0u, false) &&
             path_accepts_blocks(pose, path, blocked, blocked_count)) {
             center_route(map, pose, path, blocked, blocked_count);
+            remove_local_retraces(map, pose, path, blocked, blocked_count);
             if (path->count != 0u &&
                 path->points[path->count - 1u].x_m == goal.x_m &&
                 path->points[path->count - 1u].y_m == goal.y_m &&
@@ -721,8 +981,8 @@ static bool cell_clear(const AmrMap *map, int x, int y, bool allow_unknown)
     return true;
 }
 
-uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
-                            uint16_t waypoint_index, bool require_observed)
+static uint16_t clear_prefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                              uint16_t waypoint_index, uint16_t end_index, bool require_observed)
 {
     int x, y;
     if (map == NULL || !valid_path(pose, path, waypoint_index) ||
@@ -733,7 +993,7 @@ uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPat
     init_footprint();
     NavPoint from = {pose->x_m, pose->y_m};
     if (!footprint_clear(map, from, x, y)) return waypoint_index;
-    for (uint16_t i = waypoint_index; i < path->count; ++i) {
+    for (uint16_t i = waypoint_index; i < end_index; ++i) {
         NavPoint to = path->points[i];
         int tx, ty;
         if (!AmrMapWorldToCell(to.x_m, to.y_m, &tx, &ty)) return i;
@@ -762,7 +1022,20 @@ uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPat
         }
         from = to;
     }
-    return path->count;
+    return end_index;
+}
+
+uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                            uint16_t waypoint_index, bool require_observed)
+{
+    if (path == NULL) return waypoint_index;
+    return clear_prefix(map, pose, path, waypoint_index, path->count, require_observed);
+}
+
+bool AmrPlanActiveSegmentClear(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                               uint16_t waypoint_index)
+{
+    return clear_prefix(map, pose, path, waypoint_index, waypoint_index + 1u, false) > waypoint_index;
 }
 
 static bool path_is_clear(const AmrMap *map, const NavPose *pose, const NavPath *path,
@@ -776,6 +1049,47 @@ bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
                       const NavPath *path, uint16_t waypoint_index)
 {
     return path_is_clear(map, pose, path, waypoint_index, true);
+}
+
+bool AmrPlanReverseClear(const AmrMap *map, const NavPose *pose, float distance_m, bool require_escape)
+{
+    if (map == NULL || pose == NULL || !isfinite(pose->yaw_rad) || !isfinite(distance_m) ||
+        distance_m < 0.0f || distance_m > 0.001f * (AMR_REVERSE_DISTANCE_MM + 12))
+        return false;
+
+    const float c = cosf(pose->yaw_rad), s = sinf(pose->yaw_rad);
+    const float travel = fmaxf(0.0f, distance_m - 0.004f);
+    const NavPoint end = {pose->x_m - c * travel, pose->y_m - s * travel};
+    const float rear = distance_m + 0.001f * (AMR_BODY_REAR_MM + AMR_REVERSE_MARGIN_MM);
+    const float width = 0.001f * (AMR_BODY_HALF_WIDTH_MM + AMR_REVERSE_MARGIN_MM);
+    const float extent = hypotf(rear, width);
+    int min_x, min_y, max_x, max_y, x, y;
+    if (!AmrMapWorldToCell(pose->x_m - extent, pose->y_m - extent, &min_x, &min_y) ||
+        !AmrMapWorldToCell(pose->x_m + extent, pose->y_m + extent, &max_x, &max_y) ||
+        !AmrMapWorldToCell(end.x_m, end.y_m, &x, &y)) return false;
+    init_footprint();
+    if (require_escape) {
+        int sx, sy;
+        if (!AmrMapWorldToCell(pose->x_m, pose->y_m, &sx, &sy) ||
+            footprint_clear(map, (NavPoint){pose->x_m, pose->y_m}, sx, sy) ||
+            !footprint_clear(map, end, x, y)) return false;
+    }
+
+    /* Project the complete grid cell onto the chassis axes. Only cells
+     * entirely forward of the axle can be left behind by a straight retreat. */
+    const float half_cell = 0.5f * AMR_CELL_M * (fabsf(c) + fabsf(s));
+    for (int row = min_y; row <= max_y; ++row) {
+        for (int col = min_x; col <= max_x; ++col) {
+            if (AmrMapCell(map, col, row) != AMR_CELL_OCCUPIED) continue;
+            const NavPoint cell = AmrMapCellCenter(col, row);
+            const float dx = cell.x_m - pose->x_m, dy = cell.y_m - pose->y_m;
+            const float along = c * dx + s * dy, across = c * dy - s * dx;
+            if (along - half_cell <= 0.0f && along + half_cell >= -rear &&
+                fabsf(across) <= width + half_cell)
+                return false;
+        }
+    }
+    return true;
 }
 
 uint16_t AmrPlanOccupiedPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,

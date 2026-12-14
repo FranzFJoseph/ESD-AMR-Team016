@@ -5,12 +5,24 @@ const Part2Protocol = (() => {
   const timingTasks = ["imu", "lidar", "rx", "plan", "pose", "track", "motor", "oled", "tx"];
   const diagnosticFields = ["lidar_drop", "cmd_drop", "path_drop", "imu_sem_full",
                             "imu_errors", "i2c_wait_max_us", "rx_drop"];
+  const oledSwitchFields = ["oled_write_enabled", "oled_switch_allowed", "oled_switch_count",
+                            "oled_switch_board_ms", "oled_chunks_at_switch"];
+  const i2cFields = ["imu_nack", "imu_timeout", "imu_bus_busy", "imu_other_error",
+                     "oled_nack", "oled_timeout", "oled_bus_busy", "oled_other_error",
+                     "oled_paused", "oled_chunks_sent", "imu_sample_gap_max_us", "imu_bus_recoveries",
+                     ...oledSwitchFields];
   const driveFields = ["drive_enabled", "fault_code", "imu_ready", "left_ticks", "right_ticks",
                        "left_pwm", "right_pwm"];
   const obstacleFields = ["lidar_fresh", "lidar_blocked", "nearest_mm", "stop_mm",
                           "nearest_q6", "stop_q6", "motion", "front_q6"];
   const controlFields = ["left_ref_mm_s", "right_ref_mm_s", "left_actual_mm_s", "right_actual_mm_s",
                          "gyro_yaw10", "fused_yaw10", "bias_mdps", "brake_active"];
+  const planFields = ["plan_board_ms", "plan_scans", "plan_current_x", "plan_current_y",
+                      "plan_next_x", "plan_next_y", "plan_wall_confirmed", "plan_reason"];
+  const stackFields = ["stack_board_ms", "plan_stack_min_free_bytes", "plan_stack_total_bytes",
+                       "reset_flags", "previous_stack_overflow_task"];
+  const speedFields = ["speed_board_ms", "ot1_mv", "ot2_mv", "auto_straight_mm_s",
+                       "auto_pivot_deg_s", "pivot_yaw_fixes", "pivot_yaw_sum_mdeg"];
   const lidarFullTurnQ6 = 360 * 64;
   const lidarMotions = ["停止或方向未报", "前进", "倒车", "原地左转", "原地右转"];
   const lidarStopState = 7;
@@ -97,6 +109,30 @@ const Part2Protocol = (() => {
       return { kind, frontMm, rearMm, halfWidthMm, clearanceMm, lidarForwardMm, lidarRightMm,
                nearMm, corridorLengthMm, corridorHalfWidthMm };
     }
+    if (kind === "Q") {
+      const n = integers(tokens, speedFields.length);
+      if (!n || n.slice(0, 6).some(v => v < 0 || v > 0xffffffff) ||
+          n[1] > 3300 || n[2] > 3300 || n[3] < 120 || n[3] > 300 ||
+          n[4] < 60 || n[4] > 85 || Math.abs(n[6]) > 0x7fffffff) return null;
+      return { kind, values: n };
+    }
+    if (kind === "U") {
+      const n = integers(tokens, stackFields.length);
+      if (!n || n.some(v => v < 0) || n[0] > 0xffffffff || n[1] > n[2] || n[2] === 0 ||
+          n[2] > 131072 || n[3] > 255 || n[4] > 8) return null;
+      return { kind, values: n };
+    }
+    if (kind === "K") {
+      const n = integers(tokens.slice(0, 6), 6);
+      const reason = tokens[6];
+      if (!n || tokens.length !== 7 || !/^[a-z_]{1,32}$/.test(reason)) return null;
+      const [run, boardMs, scans, current, next, wall] = n;
+      if ([run, boardMs, scans].some(value => value < 0 || value > 0xffffffff) ||
+          current < 0 || current >= mazeSize * mazeSize ||
+          next < -1 || next >= mazeSize * mazeSize ||
+          !(next === -1 || next === current ? wall === -1 : wall === 0 || wall === 1)) return null;
+      return { kind, run, boardMs, scans, current, next, wall, reason };
+    }
     if (kind === "T") {
       const [task, ...args] = tokens;
       const n = integers(args, 3);
@@ -115,6 +151,16 @@ const Part2Protocol = (() => {
       const [state, ageMs, errors, mutexMisses, recoveries] = n;
       if (state < 0 || state > 2 || ageMs < -1 || [errors, mutexMisses, recoveries].some(value => value < 0)) return null;
       return { kind, state, ageMs, errors, mutexMisses, recoveries };
+    }
+    if (kind === "F") {
+      const legacyLength = i2cFields.length - oledSwitchFields.length;
+      const values = integers(tokens, legacyLength) ?? integers(tokens, i2cFields.length);
+      if (!values || values.some(value => value < 0 || value > 0xffffffff) ||
+          ![0, 1].includes(values[8])) return null;
+      if (values.length === legacyLength) return { kind, values };
+      const [enabled, allowed, count, boardMs, chunksAtSwitch] = values.slice(legacyLength);
+      if (![enabled, allowed].every(value => value === 0 || value === 1)) return null;
+      return { kind, values, oledSwitch: { enabled, allowed, count, boardMs, chunksAtSwitch } };
     }
     if (kind === "A") {
       const n = integers(tokens, 8);
@@ -220,7 +266,7 @@ const Part2Protocol = (() => {
     };
   }
 
-  return { timingTasks, diagnosticFields, driveFields, obstacleFields, controlFields,
+  return { timingTasks, diagnosticFields, driveFields, obstacleFields, controlFields, i2cFields, planFields, stackFields, speedFields,
            lidarStopState, lidarStops, lidarMotions, relativeBearingQ6, parse, targetCommand, exitCommand, lineReceiver,
            mazeSize, mazeCellMm, validMazeCell, mazeCoordinates, mazePosition, snapToMazeBorder,
            originCommand, mazeExitCommand };

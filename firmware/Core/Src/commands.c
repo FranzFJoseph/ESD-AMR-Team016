@@ -61,6 +61,11 @@ bool ParseVehicleCommand(const char *text, Cmd_t *command)
         parsed.kind = 'H';
     } else if (keyword(text, "MODE")) {
         parsed.kind = 'M';
+    } else if (strncmp(text, "OLED", 4U) == 0 && skip_space(text + 4) != text + 4) {
+        const char *value = skip_space(text + 4);
+        if (!keyword(value, "0") && !keyword(value, "1")) return false;
+        parsed.kind = 'O';
+        parsed.a = *value - '0';
     } else if (strncmp(text, "ORIGIN", 6U) == 0 && skip_space(text + 6) != text + 6) {
         const char *end = read_number(skip_space(text + 6), AMR_MAZE_CELLS - 1u, 0u, &parsed.a);
         if (end == NULL || skip_space(end) == end) return false;

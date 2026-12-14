@@ -8,8 +8,12 @@
 #define TWO_PI_F (2.0f * PI_F)
 #define MAX_LINEAR_MPS 0.25f
 #define MAX_WHEEL_MPS 0.35f
-#define MAX_YAW_RATE_RAD_S 1.8f
-#define TURN_IN_PLACE_RAD 0.70f
+#define MAX_PIVOT_RATE_RAD_S 1.10f
+#define PIVOT_ENTER_RAD 0.64f
+#define PIVOT_EXIT_RAD 0.18f
+#define HALF_TURN_TIE_RAD 0.14f
+#define TRACK_LOOKAHEAD_M 0.18f
+#define TRACK_MIN_STEER_DISTANCE_M 0.13f
 #define BRAKING_GAIN_PER_S 2.4f
 #define IMU_CORRECTION 0.20f
 #define LIDAR_COVERAGE_SECTOR_Q6 (15u * 64u)
@@ -282,16 +286,11 @@ static float pid_step(NavPid *pid, float error, float dt_s, bool angular,
     return clamp(base + pid->integral, lower, upper);
 }
 
-static bool braking_waypoint(const NavPath *path, uint16_t index)
+static bool braking_waypoint(const NavPath *path, uint16_t index, NavPoint previous)
 {
     if (index + 1U == path->count) {
         return true;
     }
-    if (index == 0U) {
-        return false;
-    }
-
-    const NavPoint previous = path->points[index - 1U];
     const NavPoint current = path->points[index];
     const NavPoint next = path->points[index + 1U];
     const float ax = current.x_m - previous.x_m;
@@ -317,34 +316,55 @@ NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
         !isfinite(wheelbase_m) || wheelbase_m <= 0.0f) {
         return NAV_TRACK_INVALID;
     }
+    if (!tracker->initialized) {
+        tracker->route_start = (NavPoint){pose->x_m, pose->y_m};
+        tracker->initialized = true;
+    }
 
     while (tracker->waypoint_index < path->count) {
         const uint16_t index = tracker->waypoint_index;
-        const float dx = path->points[index].x_m - pose->x_m;
-        const float dy = path->points[index].y_m - pose->y_m;
-        const float distance = hypotf(dx, dy);
-        if (!isfinite(distance)) {
-            return NAV_TRACK_INVALID;
-        }
+        const NavPoint target = path->points[index];
+        const NavPoint start = index == 0u ? tracker->route_start : path->points[index - 1u];
+        const float sx = target.x_m - start.x_m, sy = target.y_m - start.y_m;
+        const float dx = target.x_m - pose->x_m, dy = target.y_m - pose->y_m;
+        const float length = hypotf(sx, sy), distance = hypotf(dx, dy);
+        if (!isfinite(length) || !isfinite(distance)) return NAV_TRACK_INVALID;
+        const bool has_segment = length > 0.001f;
+        const float remaining = has_segment ? (dx * sx + dy * sy) / length : distance;
         const float tolerance = index + 1U == path->count ?
                                 NAV_ENDPOINT_TOLERANCE_M : NAV_WAYPOINT_TOLERANCE_M;
-        if (distance <= tolerance) {
+        if (distance <= tolerance || (index + 1u < path->count && remaining <= 0.0f &&
+                                      distance <= NAV_ENDPOINT_TOLERANCE_M)) {
             ++tracker->waypoint_index;
-            NavResetPid(&tracker->heading);
+            tracker->turning = false;
+            tracker->half_turn = false;
             continue;
         }
 
-        const float yaw_error = angle_wrap(atan2f(dy, dx) - angle_wrap(pose->yaw_rad));
-        const float yaw_rate = pid_step(&tracker->heading, yaw_error, dt_s, true,
-                                        3.0f, 0.12f, 0.035f, 0.0f,
-                                        -MAX_YAW_RATE_RAD_S, MAX_YAW_RATE_RAD_S);
-        float speed = MAX_LINEAR_MPS;
-        if (braking_waypoint(path, index)) {
-            speed = fminf(speed, BRAKING_GAIN_PER_S * distance);
+        float aim_x = dx, aim_y = dy;
+        if (has_segment) {
+            const float behind_target = clamp(remaining - TRACK_LOOKAHEAD_M, 0.0f, length) / length;
+            aim_x -= behind_target * sx;
+            aim_y -= behind_target * sy;
         }
-        /* Turn until the nose faces the waypoint, then drive forward. */
-        const float forward = speed * fmaxf(0.0f, 1.0f - fabsf(yaw_error) / TURN_IN_PLACE_RAD);
-        const float turn = yaw_rate * 0.5f * wheelbase_m;
+        float yaw_error = angle_wrap(atan2f(aim_y, aim_x) - angle_wrap(pose->yaw_rad));
+        tracker->turning = fabsf(yaw_error) > (tracker->turning ? PIVOT_EXIT_RAD : PIVOT_ENTER_RAD);
+        float forward = 0.0f, turn;
+        if (tracker->turning) {
+            /* Hold the turn direction through the ±pi wrap. */
+            if (fabsf(yaw_error) >= PI_F - HALF_TURN_TIE_RAD) tracker->half_turn = true;
+            if (fabsf(yaw_error) < 0.5f * PI_F) tracker->half_turn = false;
+            if (tracker->half_turn && yaw_error < 0.0f) yaw_error += TWO_PI_F;
+            const float rate = clamp(3.0f * yaw_error, -MAX_PIVOT_RATE_RAD_S, MAX_PIVOT_RATE_RAD_S);
+            turn = rate * 0.5f * wheelbase_m;
+        } else {
+            const float speed = braking_waypoint(path, index, start) ?
+                                fminf(MAX_LINEAR_MPS, BRAKING_GAIN_PER_S * distance) : MAX_LINEAR_MPS;
+            forward = speed * cosf(yaw_error);
+            const float aim_distance = fmaxf(TRACK_MIN_STEER_DISTANCE_M, hypotf(aim_x, aim_y));
+            const float steering = forward * wheelbase_m * sinf(yaw_error) / aim_distance;
+            turn = clamp(steering, -0.75f * forward, 0.75f * forward);
+        }
         const float left = forward - turn;
         const float right = forward + turn;
         const float peak = fmaxf(fabsf(left), fabsf(right));

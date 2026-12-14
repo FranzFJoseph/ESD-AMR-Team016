@@ -145,6 +145,7 @@ typedef struct {
     Cmd_t command;
     NavPath path;
     uint32_t sequence, origin_revision;
+    uint32_t trims_sequence;
     uint8_t fault;
 } PathMessage;
 typedef struct {
@@ -1203,10 +1204,17 @@ static bool update_slam(AmrStatus *status)
     const float cross = sinf(map_transform.yaw_rad);
     const float x_travel = align * frame.x_travel - cross * frame.y_travel;
     const float y_travel = cross * frame.x_travel + align * frame.y_travel;
-    NavPose matched = NavMapPose(frame.odom, map_transform);
+    const NavPose predicted = NavMapPose(frame.odom, map_transform);
+    NavPose matched = predicted;
     if (!AmrMapUpdate(&occupancy, &frame.scan, &matched, frame.moving,
                       x_travel, y_travel, frame.yaw_travel)) return false;
-    const NavTransform correction = NavAlignPose(frame.odom, matched);
+    NavTransform correction = map_transform;
+    if (occupancy.heading_anchored) {
+        correction.x_m += matched.x_m - predicted.x_m;
+        correction.y_m += matched.y_m - predicted.y_m;
+    } else {
+        correction = NavAlignPose(frame.odom, matched);
+    }
     taskENTER_CRITICAL();
     map_transform = correction;
     taskEXIT_CRITICAL();
@@ -1247,7 +1255,10 @@ static bool set_maze_origin(Cmd_t cmd, NavPose odom, NavPose anchor)
         grid_consumed = grid_version;
     }
     taskEXIT_CRITICAL();
-    if (accepted) AmrMapReset(&occupancy);
+    if (accepted) {
+        AmrMapReset(&occupancy);
+        occupancy.heading_anchored = true;
+    }
     return accepted;
 }
 
@@ -1300,6 +1311,7 @@ static void Task_Plan(void *arg)
     AmrMapReset(&occupancy);
     AmrStatus status = { .round_trip = 1u, .exit_x_mm = AMR_EXIT_X_MM, .exit_y_mm = AMR_EXIT_Y_MM };
     PathMessage route = {0};
+    AmrPlanResult suspended_plan = AMR_PLAN_NONE;
     NavPoint home = {0}, target = {0};
     NavPoint frontiers[AMR_FRONTIER_MEMORY];
     AmrPlanBlockedStep blocked[AMR_BLOCKED_MEMORY];
@@ -1309,7 +1321,7 @@ static void Task_Plan(void *arg)
     NavPose progress_odom = {0};
     uint32_t next_plan = deadline, no_route_since = deadline, running_sequence = 0u;
     uint32_t replan_since = deadline, settle_until = deadline;
-    bool route_tried = false;
+    bool route_tried = false, prefix_only = false;
     for (;;) {
         wait_period(&deadline, 25u);
         const uint32_t started = timing_begin(TIME_PLAN);
@@ -1351,6 +1363,7 @@ static void Task_Plan(void *arg)
                 start = anchor;
                 next_row = 0u;
                 running_sequence = 0u;
+                suspended_plan = AMR_PLAN_NONE;
                 ready = new_map = false;
                 route = (PathMessage){.command = cmd};
                 (void)queue_path(&route, 'I');
@@ -1370,6 +1383,8 @@ static void Task_Plan(void *arg)
             command_id = cmd.id;
             route = (PathMessage){ .command = cmd };
             running_sequence = 0u;
+            suspended_plan = AMR_PLAN_NONE;
+            prefix_only = false;
             status.route = AMR_PLAN_NONE;
             status.reason = AMR_OK;
             route_tried = false;
@@ -1435,7 +1450,12 @@ static void Task_Plan(void *arg)
                 if (control.state == NAV_DONE) {
                     running_sequence = 0u;
                     next_plan = now + AMR_PLAN_INTERVAL_MS;
-                    if (status.route == AMR_PLAN_GOAL) {
+                    if (prefix_only) {
+                        status.state = AMR_RECOVERING;
+                        status.reason = AMR_REPLANNING;
+                        replan_since = now;
+                        settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+                    } else if (status.route == AMR_PLAN_GOAL) {
                         if (leg == AMR_OUTBOUND) {
                             status.exit_ms = now - stage_start;
                             status.state = status.round_trip ? AMR_AT_EXIT : AMR_COMPLETE;
@@ -1465,17 +1485,35 @@ static void Task_Plan(void *arg)
                     settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
                 } else if (control.state == NAV_FAULT || control.state == NAV_LIDAR_STOP) {
                     status.reason = AMR_CONTROL_FAULT;
-                } else if (control.state == NAV_RUNNING && new_map &&
-                           !AmrPlanPathClear(&occupancy, &start, &route.path, control.index)) {
-                    /* A newly mapped wall blocks this route. Stop and plan around it.
-                     * This is the occupancy grid, not the near-lidar brake. */
-                    (void)queue_path(&route, 'I');
-                    running_sequence = 0u;
-                    status.state = AMR_RECOVERING;
-                    status.reason = AMR_REPLANNING;
-                    status.route = AMR_PLAN_NONE;
-                    replan_since = now;
-                    settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+                } else if (control.state == NAV_RUNNING && new_map && control.index < route.path.count) {
+                    const uint16_t clear_end = AmrPlanClearPrefix(&occupancy, &start, &route.path,
+                                                                  control.index, false);
+                    if (clear_end < route.path.count) {
+                        const uint16_t observed_end = AmrPlanClearPrefix(&occupancy, &start, &route.path,
+                                                                         control.index, true);
+                        if (observed_end > control.index) {
+                            /* Keep the already observed portion and its tracking state. */
+                            route.path.count = observed_end;
+                            route.trims_sequence = running_sequence;
+                            running_sequence = queue_path(&route, 'P');
+                            route.trims_sequence = 0u;
+                            prefix_only = true;
+                        } else {
+                            /* Current segment cannot be kept. Brake and review it after a fresh scan. */
+                            route.path.count -= control.index;
+                            memmove(route.path.points, route.path.points + control.index,
+                                    route.path.count * sizeof route.path.points[0]);
+                            suspended_plan = (AmrPlanResult)status.route;
+                            PathMessage hold = {.command = route.command};
+                            (void)queue_path(&hold, 'I');
+                            running_sequence = 0u;
+                            status.state = AMR_RECOVERING;
+                            status.reason = AMR_REPLANNING;
+                            status.route = AMR_PLAN_NONE;
+                            replan_since = now;
+                            settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
+                        }
+                    }
                 }
             }
 
@@ -1493,8 +1531,18 @@ static void Task_Plan(void *arg)
             if ((status.reason == AMR_OK || status.reason == AMR_REPLANNING) &&
                 status.state != AMR_AT_EXIT && status.state != AMR_COMPLETE && running_sequence == 0u &&
                 stopped && (!recovering || scanned_after_stop) && (int32_t)(now - next_plan) >= 0) {
-                AmrPlanResult plan = plan_mission_route(&start, target, leg, frontiers, frontier_count,
-                                                       blocked, blocked_count, &route.path);
+                AmrPlanResult plan = AMR_PLAN_NONE;
+                if (suspended_plan != AMR_PLAN_NONE &&
+                    AmrPlanPathClear(&occupancy, &start, &route.path, 0u) &&
+                    route_start_observed(&scan, &start, &route.path)) {
+                    plan = suspended_plan;
+                }
+                suspended_plan = AMR_PLAN_NONE;
+                if (plan == AMR_PLAN_NONE) {
+                    prefix_only = false;
+                    plan = plan_mission_route(&start, target, leg, frontiers, frontier_count,
+                                              blocked, blocked_count, &route.path);
+                }
                 /* An obstacle may have moved. Reconsider avoided edges using the live guard. */
                 if (plan == AMR_PLAN_NONE && blocked_count != 0u &&
                     (!recovering || now - replan_since >= AMR_REPLAN_RELAX_MS)) {
@@ -1684,6 +1732,20 @@ static void Task_Ctrl(void *arg)
         }
         while (osMessageQueueGet(Q_Path, &next, NULL, 0u) == osOK) {
             if (next.command.id != selected) continue;
+            if (next.trims_sequence != 0u) {
+                if (next.trims_sequence != active.sequence) continue;
+                active = next;
+                report.path_sequence = next.sequence;
+                report.count = (uint8_t)next.path.count;
+                if (report.index > report.count) report.index = report.count;
+                if (report.state == NAV_RUNNING && tracker.waypoint_index >= next.path.count) {
+                    report.state = NAV_DONE;
+                }
+                taskENTER_CRITICAL();
+                published_path = next;
+                taskEXIT_CRITICAL();
+                continue;
+            }
             active = next;
             const NavReport previous_report = report;
             report = (NavReport){ .command = next.command, .path_sequence = next.sequence,

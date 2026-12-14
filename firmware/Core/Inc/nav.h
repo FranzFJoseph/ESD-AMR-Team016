@@ -48,7 +48,10 @@ typedef struct {
 
 typedef struct {
     uint16_t waypoint_index;
-    NavPid heading;
+    NavPoint route_start;
+    bool initialized;
+    bool turning;
+    bool half_turn;
 } NavTracker;
 
 typedef enum {
@@ -62,7 +65,7 @@ bool NavUpdatePose(NavPose *pose, float left_delta_m, float right_delta_m,
                    float wheelbase_m, float imu_yaw_rad, bool imu_valid);
 
 void NavResetTracker(NavTracker *tracker);
-/* The nose turns toward the next waypoint before the axle moves forward. */
+/* Track the active segment and pivot in place for large heading changes. */
 NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
                            const NavPose *pose, float wheelbase_m, float dt_s,
                            float *left_mps, float *right_mps);

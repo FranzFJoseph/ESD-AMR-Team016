@@ -420,6 +420,52 @@ static void test_teacher_maze_round_trips(void)
     run_lidar_maze_round_trip(teacher_raycast, other_home, known_exit);
 }
 
+static void test_replan_keeps_only_the_observed_clear_prefix(void)
+{
+    AmrMapReset(&map);
+    fill(0, 0, AMR_MAP_SIZE - 1, AMR_MAP_SIZE - 1, -8);
+    const NavPose start = {2.80f, 0.37f, NAV_INITIAL_YAW_RAD};
+    const NavPath route = {.count = 3u, .points = {{2.80f, 0.70f}, {2.80f, 1.40f}, {1.40f, 2.10f}}};
+    int x, y;
+    assert(AmrMapWorldToCell(1.89f, 1.89f, &x, &y));
+    fill(x, y, x, y, 8);
+    assert(!AmrPlanPathClear(&map, &start, &route, 0u));
+    assert(AmrPlanClearPrefix(&map, &start, &route, 0u, true) == 2u);
+
+    assert(AmrMapWorldToCell(2.80f, 1.05f, &x, &y));
+    fill(x, y, x, y, 0);
+    assert(AmrPlanClearPrefix(&map, &start, &route, 0u, false) == 2u);
+    assert(AmrPlanClearPrefix(&map, &start, &route, 0u, true) == 1u);
+
+    assert(AmrMapWorldToCell(2.80f, 0.77f, &x, &y));
+    fill(x, y, x, y, 8);
+    assert(AmrPlanClearPrefix(&map, &start, &route, 0u, false) == 0u);
+}
+
+static void test_corridor_replan_joins_forward_without_a_pivot(void)
+{
+    AmrMapReset(&map);
+    fill(0, 0, AMR_MAP_SIZE - 1, AMR_MAP_SIZE - 1, -8);
+    int wall_x, wall_begin, wall_end, post_x, post_y;
+    assert(AmrMapWorldToCell(2.45f, 0.0f, &wall_x, &wall_begin));
+    assert(AmrMapWorldToCell(2.45f, 1.54f, &wall_x, &wall_end));
+    assert(AmrMapWorldToCell(3.08f, 0.56f, &post_x, &post_y));
+    fill(wall_x, wall_begin - 5, wall_x, wall_end, 8);
+    fill(post_x, post_y, post_x, post_y + 5, 8);
+
+    /* Reproduce the recorded first route revision in a synthetic corridor. */
+    const NavPose start = {2.839f, 0.366f, 1.654572f};
+    const NavPoint goal = {1.40f, 2.10f};
+    assert(AmrPlanRoute(&map, &start, goal, true, NULL, 0u, &path) == AMR_PLAN_GOAL);
+    assert(AmrPlanPathClear(&map, &start, &path, 0u));
+    assert(path.points[0].y_m > start.y_m + 0.20f);
+    assert(path.points[path.count - 1u].x_m == goal.x_m && path.points[path.count - 1u].y_m == goal.y_m);
+    NavTracker tracker = {0};
+    float left, right;
+    assert(NavTrackStep(&tracker, &path, &start, 0.171f, 0.010f, &left, &right) == NAV_TRACK_RUNNING);
+    assert(left > 0.0f && right > 0.0f);
+}
+
 int main(void)
 {
     test_wall_and_return();
@@ -429,6 +475,8 @@ int main(void)
     test_replan_around_blocked_step_to_nonzero_home();
     test_step_uses_first_boundary_and_skips_reached_waypoint();
     test_clear_centre_does_not_guarantee_clear_body();
+    test_replan_keeps_only_the_observed_clear_prefix();
+    test_corridor_replan_joins_forward_without_a_pivot();
     test_long_diagonal_is_not_unreachable();
     run_lidar_maze_round_trip(raycast, (NavPoint){0.0f, 0.070f}, (NavPoint){2.80f, 2.80f});
     test_teacher_maze_round_trips();

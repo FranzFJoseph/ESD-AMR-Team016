@@ -420,6 +420,34 @@ static bool path_accepts_blocks(const NavPose *pose, const NavPath *path,
     return blocked_count == 0u || AmrPlanPathAvoids(pose, path, 0u, blocked, blocked_count);
 }
 
+static void smooth_departure(const AmrMap *map, const NavPose *pose, NavPath *path,
+                             const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+{
+    if (path->count < 2u) return;
+    const NavPoint first = path->points[0], second = path->points[1];
+    const float dx = first.x_m - pose->x_m, dy = first.y_m - pose->y_m;
+    const float sx = second.x_m - first.x_m, sy = second.y_m - first.y_m;
+    const float lead = hypotf(dx, dy), length = hypotf(sx, sy);
+    if (lead <= NAV_WAYPOINT_TOLERANCE_M || lead > 1.5f * AMR_CELL_M ||
+        length < 2.0f * AMR_CELL_M) return;
+    const float nose_x = cosf(pose->yaw_rad), nose_y = sinf(pose->yaw_rad);
+    if (dx * nose_x + dy * nose_y >= 0.8f * lead ||
+        sx * nose_x + sy * nose_y < 0.8f * length) return;
+
+    /* Join the forward segment at a visible point, rather than pivoting to
+     * reach a grid-cell centre a few centimetres to the side of the axle. */
+    for (float distance = 4.0f * AMR_CELL_M; distance >= 2.0f * AMR_CELL_M; distance -= AMR_CELL_M) {
+        const float fraction = distance / length;
+        if (fraction >= 1.0f) continue;
+        const NavPoint join = {first.x_m + fraction * sx, first.y_m + fraction * sy};
+        const NavPath entry = {.count = 1u, .points = {join}};
+        if (!path_is_clear(map, pose, &entry, 0u, false)) continue;
+        path->points[0] = join;
+        if (path_accepts_blocks(pose, path, blocked, blocked_count)) return;
+        path->points[0] = first;
+    }
+}
+
 static bool build_path(const AmrMap *map, NavPath *path, const NavPose *pose, unsigned start,
                         unsigned target, NavPoint endpoint, const AmrPlanBlockedStep *blocked,
                         uint8_t blocked_count)
@@ -431,7 +459,10 @@ static bool build_path(const AmrMap *map, NavPath *path, const NavPose *pose, un
         memcpy(path->points, &smooth_raw[1], raw_count * sizeof(NavPoint));
         path->count = (uint16_t)raw_count;
     }
-    if (path->count != 0u && path_accepts_blocks(pose, path, blocked, blocked_count)) return true;
+    if (path->count != 0u && path_accepts_blocks(pose, path, blocked, blocked_count)) {
+        smooth_departure(map, pose, path, blocked, blocked_count);
+        return true;
+    }
     path->count = 0u;
     return false;
 }
@@ -567,22 +598,22 @@ static bool cell_clear(const AmrMap *map, int x, int y, bool allow_unknown)
     return true;
 }
 
-static bool path_is_clear(const AmrMap *map, const NavPose *pose, const NavPath *path,
-                          uint16_t waypoint_index, bool allow_unknown)
+uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                            uint16_t waypoint_index, bool require_observed)
 {
     int x, y;
     if (map == NULL || !valid_path(pose, path, waypoint_index) ||
         !AmrMapWorldToCell(pose->x_m, pose->y_m, &x, &y) ||
         AmrMapCell(map, x, y) == AMR_CELL_OCCUPIED ||
-        (!allow_unknown && AmrMapCell(map, x, y) != AMR_CELL_FREE)) return false;
+        (require_observed && AmrMapCell(map, x, y) != AMR_CELL_FREE)) return waypoint_index;
 
     init_footprint();
     NavPoint from = {pose->x_m, pose->y_m};
-    if (!footprint_clear(map, from, x, y)) return false;
-    for (unsigned i = waypoint_index; i < path->count; ++i) {
+    if (!footprint_clear(map, from, x, y)) return waypoint_index;
+    for (uint16_t i = waypoint_index; i < path->count; ++i) {
         NavPoint to = path->points[i];
         int tx, ty;
-        if (!AmrMapWorldToCell(to.x_m, to.y_m, &tx, &ty)) return false;
+        if (!AmrMapWorldToCell(to.x_m, to.y_m, &tx, &ty)) return i;
         float span = fmaxf(fabsf(to.x_m - from.x_m), fabsf(to.y_m - from.y_m));
         unsigned samples = (unsigned)ceilf(span / (0.5f * AMR_CELL_M));
         for (unsigned sample = 1; sample <= samples; ++sample) {
@@ -594,21 +625,28 @@ static bool path_is_clear(const AmrMap *map, const NavPose *pose, const NavPath 
                 nx = tx;
                 ny = ty;
             } else if (!AmrMapWorldToCell(at.x_m, at.y_m, &nx, &ny)) {
-                return false;
+                return i;
             }
-            if (!footprint_clear(map, at, nx, ny)) return false;
+            if (!footprint_clear(map, at, nx, ny)) return i;
             if (nx == x && ny == y) continue;
             if (nx != x && ny != y &&
-                (!cell_clear(map, x, ny, allow_unknown) || !cell_clear(map, nx, y, allow_unknown))) {
-                return false;
+                (!cell_clear(map, x, ny, !require_observed) || !cell_clear(map, nx, y, !require_observed))) {
+                return i;
             }
-            if (!cell_clear(map, nx, ny, allow_unknown)) return false;
+            if (!cell_clear(map, nx, ny, !require_observed)) return i;
             x = nx;
             y = ny;
         }
         from = to;
     }
-    return true;
+    return path->count;
+}
+
+static bool path_is_clear(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                          uint16_t waypoint_index, bool allow_unknown)
+{
+    return valid_path(pose, path, waypoint_index) &&
+           AmrPlanClearPrefix(map, pose, path, waypoint_index, !allow_unknown) == path->count;
 }
 
 bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,

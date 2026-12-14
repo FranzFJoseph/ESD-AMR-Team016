@@ -21,6 +21,8 @@
 #define ICP_RELIABLE_STEP_M 0.002f
 #define ICP_MAX_TURN_STEP_M 0.012f
 #define ICP_RELIABLE_TURN_RAD 0.035f
+#define ICP_ANCHORED_MAX_SWEEP_TURN_RAD 0.045f
+#define ICP_ANCHORED_MAX_SHIFT_M 0.035f
 #define BIN_COS 0.99904822158f
 #define BIN_SIN 0.04361938737f
 #define EVIDENCE_MAX 12
@@ -105,8 +107,17 @@ AmrCell AmrMapCell(const AmrMap *map, int x, int y)
     return evidence <= EVIDENCE_FREE ? AMR_CELL_FREE : AMR_CELL_UNKNOWN;
 }
 
-/* One of each two adjacent angular bins, choosing the shorter valid return. */
-static unsigned select_points(const AmrScan *scan, LocalPoint *points, unsigned *valid_bins)
+static float scan_time_offset(unsigned bin)
+{
+    const unsigned body_q6 = bin * (NAV_LIDAR_FULL_TURN_Q6 / AMR_SCAN_BINS);
+    const unsigned raw_q6 = (PART2_LIDAR_FRONT_Q6 + NAV_LIDAR_FULL_TURN_Q6 - body_q6) %
+                            NAV_LIDAR_FULL_TURN_Q6;
+    return (float)raw_q6 / (float)NAV_LIDAR_FULL_TURN_Q6 - 0.5f;
+}
+
+/* One of each two adjacent bins, deskewed to the axle frame at scan midpoint. */
+static unsigned select_points(const AmrScan *scan, LocalPoint *points, unsigned *valid_bins,
+                              NavPoint travel, float yaw_travel)
 {
     unsigned count = 0;
     *valid_bins = 0;
@@ -118,8 +129,13 @@ static unsigned select_points(const AmrScan *scan, LocalPoint *points, unsigned 
         *valid_bins += valid;
         if (valid && distance <= ICP_LIMIT_MM && !rear_body_return(bin, distance)) {
             const float range = 0.001f * distance;
-            const LocalPoint point = {.point = {range * direction.x_m + 0.001f * AMR_LIDAR_FORWARD_MM,
-                                                range * direction.y_m - 0.001f * AMR_LIDAR_RIGHT_MM},
+            const float offset = scan_time_offset(bin);
+            const float turn = yaw_travel * offset;
+            const float c = cosf(turn), s = sinf(turn);
+            const float forward = range * direction.x_m + 0.001f * AMR_LIDAR_FORWARD_MM;
+            const float left = range * direction.y_m - 0.001f * AMR_LIDAR_RIGHT_MM;
+            const LocalPoint point = {.point = {c * forward - s * left + travel.x_m * offset,
+                                                s * forward + c * left + travel.y_m * offset},
                                       .bin = (uint8_t)bin};
             if ((bin & 1U) == 0U || previous_distance == 0U) {
                 points[count++] = point;
@@ -228,17 +244,21 @@ static IcpSystem correspondences(const AmrMap *map, const LocalPoint *points,
 
 /* Damped LDLᵀ solve of the 3x3 system. Damping limits corrections along weakly
  * observed directions, such as translation down a straight corridor. */
-static NavPose icp_increment(IcpSystem system)
+static NavPose icp_increment(IcpSystem system, bool heading_anchored)
 {
     const float d0 = system.xx + 1.0f;
     const float l10 = system.xy / d0;
-    const float l20 = system.xt / d0;
     const float d1 = system.yy + 1.0f - l10 * system.xy;
+    const float u0 = system.x;
+    const float u1 = system.y - l10 * u0;
+    if (heading_anchored) {
+        const float y = u1 / d1;
+        return (NavPose){u0 / d0 - l10 * y, y, 0.0f};
+    }
+    const float l20 = system.xt / d0;
     const float projected_yt = system.yt - l20 * system.xy;
     const float l21 = projected_yt / d1;
     const float d2 = system.tt + 0.4f - l20 * system.xt - l21 * projected_yt;
-    const float u0 = system.x;
-    const float u1 = system.y - l10 * u0;
     const float u2 = system.t - l20 * u0 - l21 * u1;
     const float yaw = u2 / d2;
     const float y = u1 / d1 - l21 * yaw;
@@ -287,7 +307,7 @@ static void refine_pose(AmrMap *map, const LocalPoint *points,
     }
     float mean_error = system.squared_error / (float)initial_pairs;
     for (unsigned i = 0; i < ICP_ITERATIONS; ++i) {
-        const NavPose delta = icp_increment(system);
+        const NavPose delta = icp_increment(system, map->heading_anchored);
         const NavPose next = {estimate.x_m + delta.x_m, estimate.y_m + delta.y_m,
                               estimate.yaw_rad + delta.yaw_rad};
         if (!correction_in_bounds(initial, next)) {
@@ -321,6 +341,10 @@ static void refine_pose(AmrMap *map, const LocalPoint *points,
     }
     const NavPoint shift = {estimate.x_m - initial.x_m, estimate.y_m - initial.y_m};
     map->icp_translation_m = sqrtf(squared_norm(shift));
+    if (map->heading_anchored && map->icp_translation_m > ICP_ANCHORED_MAX_SHIFT_M) {
+        map->icp_translation_m = 0.0f;
+        return;
+    }
     map->icp_rotation_rad = estimate.yaw_rad - initial.yaw_rad;
     estimate.yaw_rad = remainderf(estimate.yaw_rad, TWO_PI);
     *pose = estimate;
@@ -390,11 +414,10 @@ static void trace_ray(AmrMap *map, int x, int y, int end_x, int end_y, bool hit)
     }
 }
 
-static void integrate_scan(AmrMap *map, const AmrScan *scan, float yaw, float yaw_travel,
-                           float x_travel, float y_travel, NavPoint origin, int x, int y)
+static void integrate_scan(AmrMap *map, const AmrScan *scan, NavPose midpoint, float yaw_travel,
+                           float x_travel, float y_travel, int x, int y)
 {
     const float bin_rad = TWO_PI / (float)AMR_SCAN_BINS;
-    const unsigned bin_q6 = NAV_LIDAR_FULL_TURN_Q6 / AMR_SCAN_BINS;
     memset(map->free_mask, 0, sizeof map->free_mask);
     memset(map->hit_mask, 0, sizeof map->hit_mask);
     for (unsigned i = 0; i < AMR_SCAN_BINS; ++i) {
@@ -405,20 +428,17 @@ static void integrate_scan(AmrMap *map, const AmrScan *scan, float yaw, float ya
             /* Bin i looks i * 2.5° left of the nose. The scanner reaches that
              * bearing when its raw angle is the front bearing minus this angle.
              * Use the heading at that moment so a straight wall stays straight. */
-            const unsigned body_q6 = i * bin_q6;
-            const unsigned raw_q6 = (PART2_LIDAR_FRONT_Q6 + NAV_LIDAR_FULL_TURN_Q6 - body_q6) %
-                                    NAV_LIDAR_FULL_TURN_Q6;
-            const float fraction = (float)raw_q6 / (float)NAV_LIDAR_FULL_TURN_Q6;
-            const float shift = fraction - 0.5f;
-            const float beam = yaw + yaw_travel * shift + (float)i * bin_rad;
-            const float sensor_x = origin.x_m + x_travel * shift;
-            const float sensor_y = origin.y_m + y_travel * shift;
-            const float hit_x = sensor_x + distance * cosf(beam);
-            const float hit_y = sensor_y + distance * sinf(beam);
+            const float shift = scan_time_offset(i);
+            const NavPose at_beam = {midpoint.x_m + x_travel * shift, midpoint.y_m + y_travel * shift,
+                                     midpoint.yaw_rad + yaw_travel * shift};
+            const NavPoint sensor = NavLidarOrigin(&at_beam);
+            const float beam = at_beam.yaw_rad + (float)i * bin_rad;
+            const float hit_x = sensor.x_m + distance * cosf(beam);
+            const float hit_y = sensor.y_m + distance * sinf(beam);
             const int end_x = grid_coordinate(hit_x);
             const int end_y = grid_coordinate(hit_y);
-            int from_x = grid_coordinate(sensor_x);
-            int from_y = grid_coordinate(sensor_y);
+            int from_x = grid_coordinate(sensor.x_m);
+            int from_y = grid_coordinate(sensor.y_m);
             if (!inside(from_x, from_y)) {
                 from_x = x;
                 from_y = y;
@@ -464,12 +484,14 @@ bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
     if (!AmrMapWorldToCell(predicted_sensor.x_m, predicted_sensor.y_m, &x, &y)) return false;
     LocalPoint points[AMR_ICP_POINTS];
     unsigned valid_bins;
-    const unsigned count = select_points(scan, points, &valid_bins);
+    const NavPoint local_travel = rotate((NavPoint){x_travel_m, y_travel_m},
+                                         cosf(pose->yaw_rad), -sinf(pose->yaw_rad));
+    const unsigned count = select_points(scan, points, &valid_bins, local_travel, yaw_travel_rad);
     if (valid_bins < ICP_MIN_PAIRS) {
         return false;
     }
     const unsigned valid_normals = estimate_normals(points, count);
-    if (moving) {
+    if (moving && (!map->heading_anchored || fabsf(yaw_travel_rad) < ICP_ANCHORED_MAX_SWEEP_TURN_RAD)) {
         refine_pose(map, points, count, valid_normals, pose);
     } else {
         map->icp_translation_m = 0.0f;
@@ -481,7 +503,7 @@ bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
     }
     const NavPoint sensor = NavLidarOrigin(pose);
     if (!AmrMapWorldToCell(sensor.x_m, sensor.y_m, &x, &y)) return false;
-    integrate_scan(map, scan, pose->yaw_rad, yaw_travel_rad, x_travel_m, y_travel_m, sensor, x, y);
+    integrate_scan(map, scan, *pose, yaw_travel_rad, x_travel_m, y_travel_m, x, y);
     save_reference(map, points, count, pose);
     ++map->scans;
     return true;

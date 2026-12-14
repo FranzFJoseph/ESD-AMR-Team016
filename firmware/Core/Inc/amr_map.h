@@ -36,6 +36,7 @@ typedef struct {
     float icp_translation_m;
     float icp_rotation_rad;
     float icp_residual_m;
+    bool heading_anchored; /* ICP solves translation only after ORIGIN. */
     /* Scratch buffers and the previous scan are local to the map owner task. */
     uint8_t free_mask[AMR_MAP_MASK_BYTES];
     uint8_t hit_mask[AMR_MAP_MASK_BYTES];
@@ -47,7 +48,7 @@ typedef struct {
 void AmrMapReset(AmrMap *map);
 /* The pose supplied is the odometry prediction at the middle of the scan.
  * The travel arguments are the axle motion from the start of that revolution
- * to its end. A moving chassis can receive a gated ICP correction. Stationary
+ * to its end, expressed in the map frame. A moving chassis can receive a gated ICP correction. Stationary
  * scans still update the map and the reference, but do not move the pose. */
 bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
                   float x_travel_m, float y_travel_m, float yaw_travel_rad);

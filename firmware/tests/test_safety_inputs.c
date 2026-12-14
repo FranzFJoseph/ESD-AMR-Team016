@@ -204,6 +204,41 @@ static void test_lidar_range_bias(void)
     assert(NavLidarCorrectRange(0u) == 0u);
 }
 
+static void test_corner_tracking_and_half_turn(void)
+{
+    NavTracker tracker = {0};
+    NavPath path = {.count = 1u, .points = {{-0.70f, 0.0f}}};
+    float left, right;
+    for (unsigned i = 0; i < 6u; ++i) {
+        const NavPose pose = {0.0f, 0.0f, (i % 2u == 0u) ? 0.004f : -0.004f};
+        assert(NavTrackStep(&tracker, &path, &pose, 0.171f, 0.010f, &left, &right) ==
+               NAV_TRACK_RUNNING);
+        assert(left < 0.0f && right > 0.0f);
+    }
+
+    path = (NavPath){.count = 5u, .points = {{2.8f, 2.1f}, {2.1f, 2.1f}, {2.1f, 1.4f},
+                                            {1.4f, 1.4f}, {1.4f, 2.1f}}};
+    NavPose pose = {2.8f, 0.0f, NAV_INITIAL_YAW_RAD + 0.14f};
+    NavResetTracker(&tracker);
+    unsigned pivots = 0u;
+    bool was_turning = false;
+    for (unsigned i = 0; i < 4000u; ++i) {
+        NavPose measured = pose;
+        measured.yaw_rad += (i % 2u == 0u) ? 0.010f : -0.010f;
+        const NavTrackStatus state = NavTrackStep(&tracker, &path, &measured, 0.171f, 0.010f, &left, &right);
+        if (state == NAV_TRACK_ARRIVED) {
+            assert(pivots == 4u && hypotf(pose.x_m - 1.4f, pose.y_m - 2.1f) <= NAV_ENDPOINT_TOLERANCE_M);
+            return;
+        }
+        assert(state == NAV_TRACK_RUNNING);
+        if (tracker.waypoint_index == 0u) assert(!tracker.turning && fabsf(pose.x_m - 2.8f) < 0.06f);
+        if (tracker.turning && !was_turning) ++pivots;
+        was_turning = tracker.turning;
+        assert(NavUpdatePose(&pose, left * 0.010f, right * 0.010f, 0.171f, 0.0f, false));
+    }
+    assert(!"corner route did not complete");
+}
+
 int main(void)
 {
     test_lidar_range_bias();
@@ -216,5 +251,6 @@ int main(void)
     test_return_with_front_obstacle();
     test_maze_origin_commands();
     test_maze_pose_alignment();
+    test_corner_tracking_and_half_turn();
     puts("IMU, LiDAR guards, nose-forward return, maze origin command and pose alignment checks passed");
 }

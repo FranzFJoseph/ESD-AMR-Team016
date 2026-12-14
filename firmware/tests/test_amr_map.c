@@ -1,4 +1,5 @@
 #include "amr_map.h"
+#include "amr_config.h"
 
 #include <assert.h>
 #include <math.h>
@@ -15,12 +16,18 @@ static AmrCell cell_at(float x, float y)
     return AmrMapCell(&map, col, row);
 }
 
-static AmrScan room_scan(NavPose pose)
+static AmrScan room_sweep(NavPose pose, NavPoint travel, float turn)
 {
     AmrScan scan = {0};
-    const NavPoint scanner = NavLidarOrigin(&pose);
     for (unsigned i = 0; i < AMR_SCAN_BINS; ++i) {
-        const float angle = pose.yaw_rad + TWO_PI * (float)i / AMR_SCAN_BINS;
+        const float bearing = TWO_PI * (float)i / AMR_SCAN_BINS;
+        const float raw = fmodf(PART2_LIDAR_FRONT_Q6 * (TWO_PI / NAV_LIDAR_FULL_TURN_Q6) +
+                                 TWO_PI - bearing, TWO_PI);
+        const float time = raw / TWO_PI - 0.5f;
+        const NavPose at = {pose.x_m + travel.x_m * time, pose.y_m + travel.y_m * time,
+                            pose.yaw_rad + turn * time};
+        const NavPoint scanner = NavLidarOrigin(&at);
+        const float angle = at.yaw_rad + bearing;
         const float x = cosf(angle);
         const float y = sinf(angle);
         const float to_side = ((x >= 0.0f ? 1.29f : -0.85f) - scanner.x_m) / x;
@@ -28,6 +35,11 @@ static AmrScan room_scan(NavPose pose)
         scan.distance_mm[i] = (uint16_t)lroundf(1000.0f * fminf(to_side, to_end));
     }
     return scan;
+}
+
+static AmrScan room_scan(NavPose pose)
+{
+    return room_sweep(pose, (NavPoint){0}, 0.0f);
 }
 
 static void test_rear_tail_return_is_not_mapped(void)
@@ -165,6 +177,38 @@ static void test_icp_preserves_turn_direction(void)
     assert(map.icp_accepted == 0u && estimate.yaw_rad > NAV_INITIAL_YAW_RAD);
 }
 
+static void test_anchored_scan_matching_and_turn_deskew(void)
+{
+    AmrMapReset(&map);
+    map.heading_anchored = true;
+    NavPose estimate = {0.011f, 0.015f, NAV_INITIAL_YAW_RAD};
+    AmrScan scan = room_scan(estimate);
+    assert(AmrMapUpdate(&map, &scan, &estimate, false, 0.0f, 0.0f, 0.0f));
+
+    const NavPose actual = {0.052f, 0.066f, NAV_INITIAL_YAW_RAD};
+    const NavPoint travel = {0.009f, 0.012f};
+    scan = room_sweep(actual, travel, 0.025f);
+    estimate = (NavPose){actual.x_m + 0.021f, actual.y_m - 0.012f, actual.yaw_rad + 0.013f};
+    const float heading = estimate.yaw_rad;
+    assert(AmrMapUpdate(&map, &scan, &estimate, true, travel.x_m, travel.y_m, 0.025f));
+    assert(map.icp_accepted == 1u && map.icp_translation_m > 0.006f);
+    assert(estimate.yaw_rad == heading && map.icp_rotation_rad == 0.0f);
+    assert(hypotf(estimate.x_m - actual.x_m, estimate.y_m - actual.y_m) < 0.012f);
+
+    /* Fresh occupancy during each pivot, with no position or heading correction. */
+    for (unsigned i = 0; i < 9u; ++i) {
+        estimate = (NavPose){actual.x_m, actual.y_m, actual.yaw_rad + 0.17f * (i + 1u)};
+        scan = room_sweep(estimate, (NavPoint){0}, 0.17f);
+        const NavPose predicted = estimate;
+        assert(AmrMapUpdate(&map, &scan, &estimate, true, 0.0f, 0.0f, 0.17f));
+        assert(map.icp_accepted == 1u && map.icp_rotation_rad == 0.0f);
+        assert(estimate.x_m == predicted.x_m && estimate.y_m == predicted.y_m &&
+               estimate.yaw_rad == predicted.yaw_rad);
+    }
+    assert(cell_at(1.29f, 0.0f) == AMR_CELL_OCCUPIED);
+    assert(cell_at(1.05f, 0.0f) == AMR_CELL_FREE);
+}
+
 int main(void)
 {
     test_rear_tail_return_is_not_mapped();
@@ -175,5 +219,6 @@ int main(void)
     test_stationary_scan_preserves_pose();
     test_icp_preserves_drive_direction();
     test_icp_preserves_turn_direction();
+    test_anchored_scan_matching_and_turn_deskew();
     puts("Mapping, ICP and boundary checks passed");
 }

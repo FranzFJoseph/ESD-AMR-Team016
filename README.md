@@ -1,6 +1,6 @@
-# Team016 AMR · v3.0 · LiDAR range correction and routing
+# Team016 AMR · v4.0 · Route stability
 
-2026-12-05 snapshot. Apply range bias correction and update the planner and dashboard protocol.
+2026-12-07 snapshot. Check path prefixes and adjust segment tracking and turns.
 
 [STM32 firmware](firmware) · [Build script](firmware/build.ps1) · [PC tools](pc) · [Protocol tests](pc/part2_protocol.test.js)
 

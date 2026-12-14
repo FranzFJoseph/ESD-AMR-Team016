@@ -29,7 +29,11 @@ bool AmrPlanFirstStep(const NavPose *pose, const NavPath *path, uint16_t waypoin
 bool AmrPlanPathAvoids(const NavPose *pose, const NavPath *path, uint16_t waypoint_index,
                         const AmrPlanBlockedStep *blocked, uint8_t blocked_count);
 
-/* Check every remaining segment against newly observed obstacles and unknown cells. */
+/* Return the exclusive end of the clear prefix, starting at waypoint_index.
+ * With require_observed, all centreline cells must also be observed free. */
+uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                            uint16_t waypoint_index, bool require_observed);
+/* Check every remaining segment against occupied cells. */
 bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
                       const NavPath *path, uint16_t waypoint_index);
 

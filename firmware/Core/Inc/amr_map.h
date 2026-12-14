@@ -45,10 +45,12 @@ typedef struct {
 } AmrMap;
 
 void AmrMapReset(AmrMap *map);
-/* The pose supplied is the odometry prediction at scan time. A moving chassis
- * can receive a gated ICP correction. Stationary scans still update the map
- * and the reference, but do not move the estimated pose. */
-bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving);
+/* The pose supplied is the odometry prediction at the middle of the scan.
+ * The travel arguments are the axle motion from the start of that revolution
+ * to its end. A moving chassis can receive a gated ICP correction. Stationary
+ * scans still update the map and the reference, but do not move the pose. */
+bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
+                  float x_travel_m, float y_travel_m, float yaw_travel_rad);
 
 bool AmrMapWorldToCell(float x_m, float y_m, int *x, int *y);
 NavPoint AmrMapCellCenter(int x, int y);

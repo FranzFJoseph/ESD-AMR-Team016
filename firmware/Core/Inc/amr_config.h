@@ -22,8 +22,19 @@
 /* Independent of heading. Keep margin over the 310 mm return reported during contact. */
 #define AMR_LIDAR_NEAR_STOP_MM 330u
 
+/* Cardboard at 210 mm read about 472 mm, and at 297 mm read about 564 mm.
+ * Subtract that 265 mm offset once. A corrected return below 50 mm is inside
+ * the C1 minimum and is not mapped, which also drops the old 300 mm ghosts. */
+#define AMR_LIDAR_RANGE_BIAS_MM 265u
+#define AMR_LIDAR_MIN_MAP_MM 50u
+
 /* Quality 1–2 repeatedly produced unconfirmed short echoes in field captures. */
 #define AMR_LIDAR_MIN_QUALITY 3u
+
+/* Tail wiring sits in the scan plane. Returns within this range and within
+ * ±50° of the rearward axis are the chassis, not a world obstacle. */
+#define AMR_MAP_REAR_IGNORE_MM 400u
+#define AMR_MAP_REAR_HALF_DEG 50u
 
 /* Millimetres from the drive axle midpoint. Measure the outermost parts
  * including wheels and mounts. Approximate measurements on 2026-12-02. */
@@ -58,6 +69,11 @@
 #define AMR_ADC_KEY_MODE  2550u
 #define AMR_ADC_KEY_WINDOW 120u
 
-#define AMR_WHEEL_LIMIT_MPS 0.12f
+#define AMR_WHEEL_LIMIT_MPS 0.25f
+
+/* Live lidar braking and the encoder-stall abort are off. The planner still
+ * avoids cells already marked occupied. Set either macro to 1 to restore it. */
+#define AMR_ENABLE_LIDAR_ESTOP 0
+#define AMR_ENABLE_ENCODER_STALL_STOP 0
 
 #endif

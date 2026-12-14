@@ -516,3 +516,19 @@ test("downloaded CSV maps every diagnostic and control value under its actual he
   assert.equal(byKind("nav").total, "14");
   assert.equal(byKind("pose").x_m, "0.124");
 });
+
+test("a hit snaps along the wall the beam is facing", () => {
+  const { snapToMazeBorder } = require("./part2_protocol.js");
+  const horizontal = snapToMazeBorder({ x: 0.04, y: 1.02 }, { x: 0.1, y: 1 });
+  assert.equal(horizontal.x, 0.04);
+  assert.ok(Math.abs(horizontal.y - 1.05) < 1e-9);
+  const vertical = snapToMazeBorder({ x: 1.20, y: 0.32 }, { x: 1, y: 0.2 });
+  assert.ok(Math.abs(vertical.x - 1.05) < 1e-9);
+  assert.equal(vertical.y, 0.32);
+  const crossing = snapToMazeBorder({ x: 1.20, y: 0.32 }, { x: 0.2, y: 1 });
+  assert.equal(crossing.x, 1.20);
+  assert.ok(Math.abs(crossing.y - 0.35) < 1e-9);
+  const offset = snapToMazeBorder({ x: 1.30, y: 0.10 }, { x: 1, y: 0 });
+  assert.ok(Math.abs(offset.x - 1.05) < 1e-9);
+  assert.equal(offset.y, 0.10);
+});

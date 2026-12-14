@@ -43,12 +43,18 @@ static void test_wall_and_return(void)
     NavPose start = pose_at(46, 56);
     NavPose exit = pose_at(65, 56);
     assert(AmrPlanRoute(&map, &start, (NavPoint){exit.x_m, exit.y_m}, true, NULL, 0, &path) == AMR_PLAN_GOAL);
-    assert(path.count >= 3);
-    assert(fabsf(route_length(start) - 51 * AMR_CELL_M) < 0.001f);
+    const float outbound = route_length(start);
+    const float straight = hypotf(exit.x_m - start.x_m, exit.y_m - start.y_m);
+    /* The wall blocks the straight line. String pulling may cut the grid corners. */
+    assert(path.count >= 2u);
+    assert(outbound > straight + 4.0f * AMR_CELL_M);
+    assert(outbound < 51.0f * AMR_CELL_M);
     assert(AmrPlanPathClear(&map, &start, &path, 0));
 
     assert(AmrPlanRoute(&map, &exit, (NavPoint){start.x_m, start.y_m}, false, NULL, 0, &path) == AMR_PLAN_GOAL);
-    assert(fabsf(route_length(exit) - 51 * AMR_CELL_M) < 0.001f);
+    const float inbound = route_length(exit);
+    assert(inbound > straight + 4.0f * AMR_CELL_M);
+    assert(inbound < 51.0f * AMR_CELL_M);
     assert(AmrPlanPathClear(&map, &exit, &path, 0));
 
     /* Block the remaining route with a newly observed wall. */
@@ -65,22 +71,24 @@ static void test_frontier_and_rejection(void)
     fill(44, 44, 64, 59, -8);
     NavPose start = pose_at(55, 49);
     NavPoint exit = AmrMapCellCenter(55, 74);
-    assert(AmrPlanRoute(&map, &start, exit, false, NULL, 0, &path) == AMR_PLAN_NONE);
-    assert(AmrPlanRoute(&map, &start, exit, true, NULL, 0, &path) == AMR_PLAN_FRONTIER);
-    assert(path.count == 1);
-    NavPoint previous = path.points[path.count - 1];
+    assert(AmrMapCell(&map, 55, 74) == AMR_CELL_UNKNOWN);
+    assert(AmrPlanRoute(&map, &start, exit, false, NULL, 0, &path) == AMR_PLAN_GOAL);
     int x, y;
-    assert(AmrMapWorldToCell(previous.x_m, previous.y_m, &x, &y));
-    assert(x == 55 && y == 59);
+    assert(AmrMapWorldToCell(path.points[path.count - 1u].x_m, path.points[path.count - 1u].y_m, &x, &y));
+    assert(x == 55 && y == 74);
     assert(AmrPlanPathClear(&map, &start, &path, 0));
 
+    /* Occupied cells still close the goal. Exploration then uses a frontier. */
+    fill(40, 61, 80, 80, 8);
+    assert(AmrPlanRoute(&map, &start, exit, false, NULL, 0, &path) == AMR_PLAN_NONE);
+    assert(AmrPlanRoute(&map, &start, exit, true, NULL, 0, &path) == AMR_PLAN_FRONTIER);
+    assert(AmrPlanPathClear(&map, &start, &path, 0));
+    NavPoint previous = path.points[path.count - 1];
     assert(AmrPlanRoute(&map, &start, exit, true, &previous, 1, &path) == AMR_PLAN_FRONTIER);
     NavPoint alternate = path.points[path.count - 1];
     assert(hypotf(previous.x_m - alternate.x_m, previous.y_m - alternate.y_m) > 0.209f);
     assert(AmrPlanPathClear(&map, &start, &path, 0));
 
-    fill(55, 49, 55, 49, 0);
-    assert(AmrPlanRoute(&map, &start, exit, true, NULL, 0, &path) == AMR_PLAN_FRONTIER);
     fill(55, 49, 55, 49, 8);
     assert(AmrPlanRoute(&map, &start, exit, true, NULL, 0, &path) == AMR_PLAN_NONE);
 }
@@ -117,12 +125,25 @@ static void test_direct_goal_requires_observed_clear_route(void)
 
     fill(58, 60, 58, 60, -8);
     fill(59, 58, 59, 58, 0);
+    assert(AmrMapCell(&map, 59, 58) == AMR_CELL_UNKNOWN);
     assert(AmrPlanRoute(&map, &start, goal, true, NULL, 0, &path) == AMR_PLAN_GOAL);
-    assert(path.count > 1u && AmrPlanPathClear(&map, &start, &path, 0));
+    assert(path.points[path.count - 1u].x_m == goal.x_m && path.points[path.count - 1u].y_m == goal.y_m);
+    assert(AmrPlanPathClear(&map, &start, &path, 0));
 
     fill(62, 61, 62, 61, 0);
-    assert(AmrPlanRoute(&map, &start, goal, false, NULL, 0, &path) == AMR_PLAN_NONE);
-    assert(path.count == 0u);
+    assert(AmrMapCell(&map, 62, 61) == AMR_CELL_UNKNOWN);
+    assert(AmrPlanRoute(&map, &start, goal, false, NULL, 0, &path) == AMR_PLAN_GOAL);
+    assert(path.points[path.count - 1u].x_m == goal.x_m && path.points[path.count - 1u].y_m == goal.y_m);
+    assert(AmrPlanPathClear(&map, &start, &path, 0));
+
+    /* Beyond the old 1 m shortcut, a fully observed corridor is still one segment. */
+    fill(30, 54, 100, 56, -8);
+    const NavPose far_start = pose_at(32, 55);
+    const NavPoint far_goal = AmrMapCellCenter(96, 55);
+    assert(hypotf(far_goal.x_m - far_start.x_m, far_goal.y_m - far_start.y_m) > 1.0f);
+    assert(AmrPlanRoute(&map, &far_start, far_goal, false, NULL, 0, &path) == AMR_PLAN_GOAL);
+    assert(path.count == 1u && path.points[0].x_m == far_goal.x_m && path.points[0].y_m == far_goal.y_m);
+    assert(AmrPlanPathClear(&map, &far_start, &path, 0));
 }
 
 static void test_replan_around_blocked_step_to_nonzero_home(void)
@@ -303,7 +324,6 @@ static void run_lidar_maze_round_trip(MazeRaycast cast, NavPoint home, NavPoint 
     uint8_t rejected_count = 0;
     uint16_t waypoint = 0;
     bool returning = false;
-    bool explored = false;
     AmrPlanResult leg = AMR_PLAN_NONE;
     const float radius = 0.001f * NavBodyClearanceRadiusMm();
     for (unsigned cycle = 0; cycle < 800; ++cycle) {
@@ -320,9 +340,8 @@ static void run_lidar_maze_round_trip(MazeRaycast cast, NavPoint home, NavPoint 
             scan.distance_mm[bin] = (uint16_t)(1000.0f * distance + 0.5f);
         }
         NavPose corrected = pose;
-        assert(AmrMapUpdate(&map, &scan, &corrected, true));
+        assert(AmrMapUpdate(&map, &scan, &corrected, true, 0.0f, 0.0f, 0.0f));
         if (hypotf(pose.x_m - goal.x_m, pose.y_m - goal.y_m) < NAV_ENDPOINT_TOLERANCE_M) {
-            assert(explored);
             if (returning) return;
             returning = true;
             goal = home;
@@ -343,7 +362,6 @@ static void run_lidar_maze_round_trip(MazeRaycast cast, NavPoint home, NavPoint 
             assert(leg != AMR_PLAN_NONE);
             assert(!returning || leg == AMR_PLAN_GOAL);
             assert(AmrPlanPathClear(&map, &pose, &path, 0u));
-            explored |= leg == AMR_PLAN_FRONTIER;
             waypoint = 0;
         }
         float dx = path.points[waypoint].x_m - pose.x_m;
@@ -359,6 +377,29 @@ static void run_lidar_maze_round_trip(MazeRaycast cast, NavPoint home, NavPoint 
         pose.yaw_rad = atan2f(dy, dx);
     }
     assert(!"synthetic maze round trip timed out");
+}
+
+/* A diagonal corridor records one grid corner per cell. The old 64-point cap
+ * discarded that route even though the centreline is clear. */
+static void test_long_diagonal_is_not_unreachable(void)
+{
+    AmrMapReset(&map);
+    const int width = 8;
+    for (int y = 0; y < AMR_MAP_SIZE; ++y) {
+        for (int x = 0; x < AMR_MAP_SIZE; ++x) {
+            if (x < 15 || y < 15 || x > 95 || y > 95 || x - y > width || y - x > width) {
+                map.evidence[y * AMR_MAP_SIZE + x] = 8;
+            }
+        }
+    }
+    const NavPoint origin = AmrMapCellCenter(20, 20);
+    const NavPose start = {origin.x_m, origin.y_m, 0.0f};
+    const NavPoint goal = AmrMapCellCenter(90, 90);
+    assert(AmrPlanRoute(&map, &start, goal, false, NULL, 0, &path) == AMR_PLAN_GOAL);
+    assert(path.count >= 1u && path.count <= 16u);
+    assert(path.points[path.count - 1u].x_m == goal.x_m);
+    assert(path.points[path.count - 1u].y_m == goal.y_m);
+    assert(AmrPlanPathClear(&map, &start, &path, 0u));
 }
 
 static void test_teacher_maze_round_trips(void)
@@ -388,6 +429,7 @@ int main(void)
     test_replan_around_blocked_step_to_nonzero_home();
     test_step_uses_first_boundary_and_skips_reached_waypoint();
     test_clear_centre_does_not_guarantee_clear_body();
+    test_long_diagonal_is_not_unreachable();
     run_lidar_maze_round_trip(raycast, (NavPoint){0.0f, 0.070f}, (NavPoint){2.80f, 2.80f});
     test_teacher_maze_round_trips();
     puts("AMR planner tests passed");

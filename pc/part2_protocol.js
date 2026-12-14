@@ -181,6 +181,20 @@ const Part2Protocol = (() => {
     return { x: xCell * mazeCellMm / 1000, y: yCell * mazeCellMm / 1000 };
   }
 
+  /* Snap onto the nearest 0.70 m border along the axis the beam faces. */
+  function snapToMazeBorder(point, direction) {
+    const cell = mazeCellMm / 1000;
+    const limit = 0.35;
+    const border = value => (Math.floor(value / cell) + 0.5) * cell;
+    const horizontal = Math.abs(direction?.y || 0) > Math.abs(direction?.x || 0);
+    if (horizontal) {
+      const line = border(point.y);
+      return { x: point.x, y: Math.abs(point.y - line) <= limit ? line : point.y };
+    }
+    const line = border(point.x);
+    return { x: Math.abs(point.x - line) <= limit ? line : point.x, y: point.y };
+  }
+
   function mazeExitCommand(xText, yText) {
     const { x, y } = mazePosition(...mazeCoordinates(xText, yText));
     return exitCommand(String(x), String(y));
@@ -208,7 +222,8 @@ const Part2Protocol = (() => {
 
   return { timingTasks, diagnosticFields, driveFields, obstacleFields, controlFields,
            lidarStopState, lidarStops, lidarMotions, relativeBearingQ6, parse, targetCommand, exitCommand, lineReceiver,
-           mazeSize, mazeCellMm, validMazeCell, mazeCoordinates, mazePosition, originCommand, mazeExitCommand };
+           mazeSize, mazeCellMm, validMazeCell, mazeCoordinates, mazePosition, snapToMazeBorder,
+           originCommand, mazeExitCommand };
 })();
 
 if (typeof module === "object") module.exports = Part2Protocol;

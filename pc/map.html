@@ -199,18 +199,22 @@
 const BINS = 72;              // 5° 一桶
 const BIN_DEG = 5;
 const MAX_MM = 12000;
+const MIN_MAP_MM = 50;
 const MAP_ZOOM_DEFAULT = 45;
 
 const st = {
   connected: false,
   sim: false,
   prevPose: null,
+  sweepPose: null,
+  pendingSweep: null,
   grid: new Map(),
   evts: [],
   gyro: 0,
   lastTh: null,
   lastThT: 0,
   bins: new Float32Array(BINS).fill(0),
+  scanComplete: false,
   sweep: 0,
   scanFrames: 0,
   pts: [],                    // {x,y,t}
@@ -605,14 +609,6 @@ function drawMap() {
   if (st.stopPoint) {
     const { pose, relativeRad, distanceMm } = st.stopPoint;
     const yaw = pose.th * Math.PI / 180;
-    if (st.footprint) {
-      const axle = worldToScreen(pose, w, h);
-      ctx.save();
-      ctx.translate(axle.x, axle.y);
-      ctx.rotate(-yaw);
-      drawStopGuard(ctx, st.footprint, s, st.stopPoint);
-      ctx.restore();
-    }
     const sensor = lidarPosition(pose.x, pose.y, yaw, st.footprint);
     const angle = yaw + relativeRad;
     const point = worldToScreen({ x: sensor.x + distanceMm / 1000 * Math.cos(angle),
@@ -676,6 +672,18 @@ const parse = {
     samplePose(st.lastPoseTime);
   },
 
+  // "L x0 y0 th0 x1 y1 th1" — 这一圈开始和结束时的位姿，毫米和 0.1°
+  scanPose(line) {
+    const t = line.trim().split(/\s+/);
+    if (t.length < 7) return;
+    const n = t.slice(1, 7).map(Number);
+    if (n.some(value => !Number.isFinite(value))) return;
+    st.pendingSweep = {
+      start: { x: n[0] / 1000, y: n[1] / 1000, th: n[2] / 10 },
+      end: { x: n[3] / 1000, y: n[4] / 1000, th: n[5] / 10 },
+    };
+  },
+
   // "S 30 1200 0 800 ..."  角度单位度，距离单位 mm
   scan(line) {
     const t = line.trim().split(/\s+/);
@@ -683,6 +691,17 @@ const parse = {
     const a0 = parseInt(t[1], 10);
     if (!Number.isFinite(a0)) return;
     const k = Math.floor(a0 / BIN_DEG);
+    // Angle 0 starts the next revolution. Project the bins already stored
+    // before this packet replaces the first sector, or that sector is drawn
+    // with the previous heading and a straight wall bows outward.
+    if (k === 0 && st.scanComplete) {
+      pushEvt("SCAN", st.scanFrames, a0);
+      onSweepDone();
+    }
+    if (k === 0) {
+      st.sweepPose = st.pendingSweep;
+      st.pendingSweep = null;
+    }
     for (let i = 2; i < t.length; i++) {
       const d = parseInt(t[i], 10);
       if (!Number.isFinite(d)) continue;
@@ -690,7 +709,8 @@ const parse = {
       if (idx >= 0 && idx < BINS) st.bins[idx] = d;
     }
     st.scanFrames++;
-    if (k === 0) { pushEvt("SCAN", st.scanFrames, a0); onSweepDone(); }          // 收到第 0 包视为一圈收齐
+    if (k === 0) st.scanComplete = false;
+    else if (k + (t.length - 2) >= BINS) st.scanComplete = true;
   },
 
   // "RT ax=.. az=.. gz=.. eL=.. eR=.. oX=.. oY=.. oT=.. o1=.. o2=.. v=.. w=.."
@@ -729,11 +749,11 @@ const parse = {
 
 function onSweepDone() {
   st.sweep++;
-  // 把当前一圈投影到世界坐标
-  // 一圈扫描约 100 ms，期间车在动/在转：按点的角度在
-  // 「上一圈位姿 -> 本圈位姿」之间插值，避免整圈钉在一个位姿上（PATCHED_MAP4）
-  const P0 = st.prevPose || st.pose;
-  const P1 = st.pose;
+  // 用这一圈自己的起止位姿投影。收到数据包时的当前位姿已经晚了，
+  // 车在动时墙会跟着车走，并且几圈叠在一起变粗。
+  const span = st.sweepPose;
+  const P0 = span ? span.start : st.pose;
+  const P1 = span ? span.end : st.pose;
   let dth = P1.th - P0.th;
   while (dth > 180) dth -= 360;
   while (dth < -180) dth += 360;
@@ -741,7 +761,7 @@ function onSweepDone() {
   const frontQ6 = st.obstacleStatus?.frontQ6;
   for (let i = 0; i < BINS; i++) {
     const d = st.bins[i];
-    if (d <= 0) continue;
+    if (d < MIN_MAP_MM) continue;
     const aDeg = i * BIN_DEG + BIN_DEG / 2;
     const f = Math.max(0, Math.min(1, aDeg / 360));
     const th = (P0.th + dth * f) * Math.PI / 180;
@@ -754,11 +774,9 @@ function onSweepDone() {
     const a = bodyDeg * Math.PI / 180;
     const xb = d / 1000 * Math.cos(a);
     const yb = d / 1000 * Math.sin(a);
-    st.pts.push({
-      x: origin.x + xb * c - yb * s,
-      y: origin.y + xb * s + yb * c,
-      t: tnow,
-    });
+    const wx = xb * c - yb * s;
+    const wy = xb * s + yb * c;
+    st.pts.push({ x: origin.x + wx, y: origin.y + wy, t: tnow });
   }
   st.prevPose = { x: P1.x, y: P1.y, th: P1.th };
   if (st.pts.length > 60000) st.pts.splice(0, st.pts.length - 60000);
@@ -869,6 +887,8 @@ function clearWorldFrame() {
   st.pts = [];
   st.grid.clear();
   st.bins.fill(0);
+  st.scanComplete = false;
+  st.sweepPose = st.pendingSweep = null;
   st.draftGoal = null;
   st.prevPose = st.poseSample = null;
   st.lastPoseTime = st.lastThT = st.gyro = 0;
@@ -957,8 +977,6 @@ function acceptOrigin(message) {
   if (st.originPending && message.xCell === st.originPending.xCell &&
       message.yCell === st.originPending.yCell && message.heading === st.originPending.heading) st.originPending = null;
   clearWorldFrame();
-  st.obstacleStatus = null;
-  st.obstacleAt = 0;
   const point = message.revision ? Part2Protocol.mazePosition(message.xCell, message.yCell) : { x: 0, y: 0 };
   Object.assign(st.pose, point, { th: message.heading ?? 90, v: 0, w: 0 });
   if (message.revision) {
@@ -1135,20 +1153,14 @@ function updateObstacleStatus(now = performance.now()) {
     return;
   }
   const health = sample.fresh ? "LiDAR 数据有效" : "LiDAR 数据过期";
-  const blocked = !sample.fresh ? "近障状态不可用" : sample.blocked ? "保护区内有近障" : "未触发近障保护";
+  const blocked = "近障保护已关闭";
   const nearest = sample.nearestMm
     ? sample.nearestMm + " mm" + formatLidarBearing(sample.nearestQ6, sample.frontQ6) : "无有效回波";
   const distance = sample.fresh ? "最近回波" : "最后回波";
   const motion = sample.motion === undefined ? "" : " · 运动方向 " + Part2Protocol.lidarMotions[sample.motion];
-  let guard = "";
-  if (sample.frontQ6 !== undefined) {
-    if (sample.frontQ6 < 0) guard = " · 车头未标定";
-    else if (sample.motion === 1 || sample.motion === 2) guard = " · 行驶方向保护";
-    else if (sample.motion === 0) guard = " · 静止时检查前进保护区";
-    else guard = " · 近身保护";
-  }
+  const guard = sample.frontQ6 !== undefined && sample.frontQ6 < 0 ? " · 车头未标定" : "";
   element.textContent = health + " · " + blocked + " · " + distance + " " + nearest + motion + guard;
-  element.className = sample.fresh && !sample.blocked ? "" : "warn";
+  element.className = sample.fresh ? "" : "warn";
 }
 
 function acceptPart2(message) {
@@ -1225,7 +1237,7 @@ function acceptPart2(message) {
     st.footprint = message;
     document.getElementById("dFootprint").textContent =
       `青色车身 ${2 * message.halfWidthMm} × ${message.frontMm + message.rearMm} mm · ` +
-      `黄色规划净空半径 ${message.clearanceMm} mm · 红色停车回波及雷达保护范围`;
+      `黄色规划净空半径 ${message.clearanceMm} mm`;
   } else if (message.kind === "W" && st.nav && st.nav.run === message.run && message.index < st.nav.total) {
     if (!st.waypoints.has(message.index)) {
       recordRow("waypoint", [message.x, message.y, "", message.run, "", "", "", message.index]);
@@ -1414,6 +1426,7 @@ async function connectBt() {
 
 function feedLine(line) {
   if (line[0] === "S" && line[1] === " ") parse.scan(line);
+  else if (line[0] === "L" && line[1] === " ") parse.scanPose(line);
   else if (line[0] === "P" && line[1] === " ") parse.p(line);
   else if (line.startsWith("RT ")) parse.rt(line);
   else {
@@ -1617,6 +1630,8 @@ document.getElementById("btnReset").onclick = () => {
 document.getElementById("btnClear").onclick = () => {
   st.pts = []; st.trail = []; st.sweep = 0; st.scanFrames = 0;
   st.bins.fill(0);
+  st.scanComplete = false;
+  st.sweepPose = st.pendingSweep = null;
   st.grid.clear(); st.evts = []; st.gyro = 0; st.lastTh = null;   /* PATCHED_DASH2 */
   st.ogm = null;
   updateMission();

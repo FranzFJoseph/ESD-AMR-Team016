@@ -6,12 +6,10 @@
 
 #define PI_F 3.14159265359f
 #define TWO_PI_F (2.0f * PI_F)
-#define MAX_LINEAR_MPS 0.20f
-#define MAX_REVERSE_MPS 0.10f
+#define MAX_LINEAR_MPS 0.25f
 #define MAX_WHEEL_MPS 0.35f
 #define MAX_YAW_RATE_RAD_S 1.8f
 #define TURN_IN_PLACE_RAD 0.70f
-#define REVERSE_HEADING_RAD (100.0f * PI_F / 180.0f)
 #define BRAKING_GAIN_PER_S 2.4f
 #define IMU_CORRECTION 0.20f
 #define LIDAR_COVERAGE_SECTOR_Q6 (15u * 64u)
@@ -60,6 +58,12 @@ static void record_closest(NavLidarHit *closest, NavLidarHit hit)
 uint16_t NavLidarBodyAngleQ6(uint16_t raw_q6, uint16_t front_q6)
 {
     return (uint16_t)((front_q6 + NAV_LIDAR_FULL_TURN_Q6 - raw_q6) % NAV_LIDAR_FULL_TURN_Q6);
+}
+
+uint16_t NavLidarCorrectRange(uint16_t reported_mm)
+{
+    if (reported_mm <= AMR_LIDAR_RANGE_BIAS_MM) return 0u;
+    return (uint16_t)(reported_mm - AMR_LIDAR_RANGE_BIAS_MM);
 }
 
 static void lidar_mark_hazard(NavLidarGuard *guard, NavLidarZone zone, NavLidarHit hit)
@@ -330,25 +334,17 @@ NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
             continue;
         }
 
-        float yaw_error = angle_wrap(atan2f(dy, dx) - angle_wrap(pose->yaw_rad));
-        /* Keep the chosen direction for this segment as heading and odometry change. */
-        if (!tracker->heading.initialized) tracker->reverse = fabsf(yaw_error) >= REVERSE_HEADING_RAD;
-        if (tracker->reverse) yaw_error = angle_wrap(yaw_error + PI_F);
+        const float yaw_error = angle_wrap(atan2f(dy, dx) - angle_wrap(pose->yaw_rad));
         const float yaw_rate = pid_step(&tracker->heading, yaw_error, dt_s, true,
                                         3.0f, 0.12f, 0.035f, 0.0f,
                                         -MAX_YAW_RATE_RAD_S, MAX_YAW_RATE_RAD_S);
-        float speed = tracker->reverse ? MAX_REVERSE_MPS : MAX_LINEAR_MPS;
+        float speed = MAX_LINEAR_MPS;
         if (braking_waypoint(path, index)) {
             speed = fminf(speed, BRAKING_GAIN_PER_S * distance);
         }
-        const float forward = (tracker->reverse ? -speed : speed) *
-                              fmaxf(0.0f, 1.0f - fabsf(yaw_error) / TURN_IN_PLACE_RAD);
-        float turn = yaw_rate * 0.5f * wheelbase_m;
-        if (forward < 0.0f) {
-            /* Steer in reverse using two backward wheel targets. */
-            const float turn_limit = -0.85f * forward;
-            turn = clamp(turn, -turn_limit, turn_limit);
-        }
+        /* Turn until the nose faces the waypoint, then drive forward. */
+        const float forward = speed * fmaxf(0.0f, 1.0f - fabsf(yaw_error) / TURN_IN_PLACE_RAD);
+        const float turn = yaw_rate * 0.5f * wheelbase_m;
         const float left = forward - turn;
         const float right = forward + turn;
         const float peak = fmaxf(fabsf(left), fabsf(right));

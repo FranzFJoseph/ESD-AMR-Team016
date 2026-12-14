@@ -49,7 +49,6 @@ typedef struct {
 typedef struct {
     uint16_t waypoint_index;
     NavPid heading;
-    bool reverse;
 } NavTracker;
 
 typedef enum {
@@ -63,7 +62,7 @@ bool NavUpdatePose(NavPose *pose, float left_delta_m, float right_delta_m,
                    float wheelbase_m, float imu_yaw_rad, bool imu_valid);
 
 void NavResetTracker(NavTracker *tracker);
-/* A waypoint well behind the axle is tracked with negative linear speed. */
+/* The nose turns toward the next waypoint before the axle moves forward. */
 NavTrackStatus NavTrackStep(NavTracker *tracker, const NavPath *path,
                            const NavPose *pose, float wheelbase_m, float dt_s,
                            float *left_mps, float *right_mps);
@@ -105,6 +104,8 @@ typedef struct {
 void NavLidarResetSweep(NavLidarGuard *guard);
 /* Convert clockwise scanner Q6 to counterclockwise Q6 from the vehicle front. */
 uint16_t NavLidarBodyAngleQ6(uint16_t raw_q6, uint16_t front_q6);
+/* Remove the measured range offset. A return inside the offset becomes absent. */
+uint16_t NavLidarCorrectRange(uint16_t reported_mm);
 /* Update scan and guard state. Return true when the point is suitable for mapping. */
 /* front_q6 is the Q6 front angle of the chassis, or -1 when uncalibrated. */
 bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_mm,

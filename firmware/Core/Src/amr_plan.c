@@ -9,7 +9,12 @@
 #define PREFERRED_EXTRA_MM 50
 #define OPEN_BUCKETS 3u
 #define REJECT_RADIUS_M (3.0f * AMR_CELL_M)
-#define DIRECT_GOAL_RANGE_M 1.0f
+/* Same-f successors that step toward the goal. Depth-first order reaches the
+ * goal before the rest of the equal-f contour is expanded. */
+#define HOT_CAP 512u
+/* Grid corners before string-pull. A long diagonal records one corner per
+ * cell; the published path is shortened to NAV_MAX_WAYPOINTS afterwards. */
+#define RAW_CORNER_CAP 1024u
 
 typedef struct {
     uint32_t words[GRID_WORDS];
@@ -21,6 +26,10 @@ static GridBits preferred;
 static GridBits closed;
 static GridBits open[OPEN_BUCKETS];
 static uint8_t parent[(AMR_MAP_CELLS + 3) / 4];
+static uint16_t hot[HOT_CAP];
+static unsigned hot_count;
+static NavPoint smooth_raw[RAW_CORNER_CAP + 1u];
+static NavPoint smooth_kept[NAV_MAX_WAYPOINTS];
 
 static struct {
     int radius_mm, hard_cells, preferred_cells;
@@ -159,6 +168,49 @@ static void bits_remove(GridBits *bits, unsigned index)
     }
 }
 
+/* Word updates used while building clearance. Block summaries are rebuilt once. */
+static void bits_mark(GridBits *bits, unsigned index)
+{
+    bits->words[index / 32u] |= UINT32_C(1) << (index % 32u);
+}
+
+static void bits_unmark(GridBits *bits, unsigned index)
+{
+    bits->words[index / 32u] &= ~(UINT32_C(1) << (index % 32u));
+}
+
+static void bits_index_blocks(GridBits *bits)
+{
+    memset(bits->blocks, 0, sizeof bits->blocks);
+    for (unsigned word = 0; word < GRID_WORDS; ++word) {
+        if (bits->words[word] != 0) {
+            bits->blocks[word / 32u] |= UINT32_C(1) << (word % 32u);
+        }
+    }
+}
+
+static void hot_reset(void)
+{
+    hot_count = 0u;
+}
+
+static void hot_push(unsigned cell)
+{
+    if (hot_count < HOT_CAP) hot[hot_count++] = (uint16_t)cell;
+}
+
+static bool hot_pop(unsigned bucket, unsigned *cell)
+{
+    while (hot_count > 0u) {
+        unsigned candidate = hot[--hot_count];
+        if (bits_has(&open[bucket], candidate)) {
+            *cell = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool bits_first(const GridBits *bits, unsigned *index)
 {
     for (unsigned block = 0; block < GRID_BLOCKS; ++block) {
@@ -211,10 +263,10 @@ static bool inside_clearance_border(int x, int y)
 static void build_clearance(const AmrMap *map)
 {
     memset(&clearance, 0, sizeof clearance);
-    for (int y = footprint.hard_cells; y < AMR_MAP_SIZE - footprint.hard_cells; ++y) {
-        for (int x = footprint.hard_cells; x < AMR_MAP_SIZE - footprint.hard_cells; ++x) {
-            bits_add(&clearance, cell_index(x, y));
-        }
+    for (int y = footprint.hard_cells; y < (int)AMR_MAP_SIZE - footprint.hard_cells; ++y) {
+        unsigned begin = cell_index(footprint.hard_cells, y);
+        unsigned end = cell_index((int)AMR_MAP_SIZE - footprint.hard_cells, y);
+        for (unsigned index = begin; index < end; ++index) bits_mark(&clearance, index);
     }
     preferred = clearance;
     for (int y = 0; y < (int)AMR_MAP_SIZE; ++y) {
@@ -227,13 +279,15 @@ static void build_clearance(const AmrMap *map)
                 for (int col = -soft_width; col <= soft_width; ++col) {
                     if (inside_clearance_border(x + col, y + row)) {
                         unsigned index = cell_index(x + col, y + row);
-                        bits_remove(&preferred, index);
-                        if (absolute(col) <= hard_width) bits_remove(&clearance, index);
+                        bits_unmark(&preferred, index);
+                        if (absolute(col) <= hard_width) bits_unmark(&clearance, index);
                     }
                 }
             }
         }
     }
+    bits_index_blocks(&clearance);
+    bits_index_blocks(&preferred);
 }
 
 static bool footprint_clear(const AmrMap *map, NavPoint at, int x, int y)
@@ -284,39 +338,100 @@ static NavPoint cell_center(unsigned cell)
     return AmrMapCellCenter((int)(cell % AMR_MAP_SIZE), (int)(cell / AMR_MAP_SIZE));
 }
 
-static bool reconstruct(NavPath *path, unsigned start, unsigned target, NavPoint endpoint)
+/* Corners land in smooth_raw[1..count]. The walk starts at the goal, so the
+ * buffer is reversed before return. Failing here used to throw away a route
+ * that merely had more than NAV_MAX_WAYPOINTS bends. */
+static bool reconstruct(unsigned start, unsigned target, NavPoint endpoint, unsigned *count)
 {
     unsigned cell = target;
     unsigned previous_direction = 4;
-    path->points[path->count++] = endpoint;
+    unsigned corners = 0;
+    unsigned steps = 0;
+    smooth_raw[1u + corners++] = endpoint;
     while (cell != start) {
+        if (++steps > AMR_MAP_CELLS || corners >= RAW_CORNER_CAP) return false;
         unsigned direction = (parent[cell / 4u] >> (2u * (cell % 4u))) & 3u;
         int x = (int)(cell % AMR_MAP_SIZE);
         int y = (int)(cell / AMR_MAP_SIZE);
+        int next_x = x + dx[direction];
+        int next_y = y + dy[direction];
+        if (next_x < 0 || next_y < 0 || next_x >= AMR_MAP_SIZE || next_y >= AMR_MAP_SIZE) return false;
         if (previous_direction != 4u && direction != previous_direction) {
-            if (path->count == NAV_MAX_WAYPOINTS) {
-                path->count = 0u;
-                return false;
-            }
-            path->points[path->count++] = AmrMapCellCenter(x, y);
+            smooth_raw[1u + corners++] = AmrMapCellCenter(x, y);
         }
         previous_direction = direction;
-        cell = cell_index(x + dx[direction], y + dy[direction]);
+        cell = cell_index(next_x, next_y);
     }
-    for (unsigned i = 0; i < path->count / 2u; ++i) {
-        unsigned j = path->count - i - 1u;
-        NavPoint tmp = path->points[i];
-        path->points[i] = path->points[j];
-        path->points[j] = tmp;
+    for (unsigned i = 0; i < corners / 2u; ++i) {
+        unsigned j = corners - i - 1u;
+        NavPoint tmp = smooth_raw[1u + i];
+        smooth_raw[1u + i] = smooth_raw[1u + j];
+        smooth_raw[1u + j] = tmp;
     }
+    *count = corners;
     return true;
 }
 
-static bool build_path(NavPath *path, const NavPose *pose, unsigned start, unsigned target,
-                        NavPoint endpoint, const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+static bool path_is_clear(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                          uint16_t waypoint_index, bool allow_unknown);
+
+static bool segment_is_clear(const AmrMap *map, NavPoint from, NavPoint to,
+                             const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
 {
-    if (!reconstruct(path, start, target, endpoint)) return false;
-    if (blocked_count == 0u || AmrPlanPathAvoids(pose, path, 0u, blocked, blocked_count)) return true;
+    const NavPose pose = {from.x_m, from.y_m, 0.0f};
+    const NavPath segment = {.count = 1u, .points = {to}};
+    /* Unknown cells are still drivable. Occupied cells and the body footprint
+     * are not, so a chord can cut a staircase without crossing a mapped wall. */
+    if (!path_is_clear(map, &pose, &segment, 0u, true)) return false;
+    return blocked_count == 0u || AmrPlanPathAvoids(&pose, &segment, 0u, blocked, blocked_count);
+}
+
+/* Replace grid corners with the longest collision-free chords. The endpoint stays. */
+static bool shorten_path(const AmrMap *map, const NavPose *pose, unsigned raw_count,
+                         const AmrPlanBlockedStep *blocked, uint8_t blocked_count, NavPath *path)
+{
+    if (raw_count == 0u) return false;
+    smooth_raw[0] = (NavPoint){pose->x_m, pose->y_m};
+    const unsigned count = raw_count + 1u;
+    unsigned kept = 0u;
+    unsigned anchor = 0u;
+    while (anchor + 1u < count) {
+        unsigned next = count - 1u;
+        while (next > anchor + 1u &&
+               !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count)) {
+            --next;
+        }
+        if (next == anchor + 1u &&
+            !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count)) {
+            return false;
+        }
+        if (kept == NAV_MAX_WAYPOINTS) return false;
+        smooth_kept[kept++] = smooth_raw[next];
+        anchor = next;
+    }
+    memcpy(path->points, smooth_kept, kept * sizeof *smooth_kept);
+    path->count = (uint16_t)kept;
+    return true;
+}
+
+static bool path_accepts_blocks(const NavPose *pose, const NavPath *path,
+                                const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+{
+    return blocked_count == 0u || AmrPlanPathAvoids(pose, path, 0u, blocked, blocked_count);
+}
+
+static bool build_path(const AmrMap *map, NavPath *path, const NavPose *pose, unsigned start,
+                        unsigned target, NavPoint endpoint, const AmrPlanBlockedStep *blocked,
+                        uint8_t blocked_count)
+{
+    unsigned raw_count = 0;
+    if (!reconstruct(start, target, endpoint, &raw_count)) return false;
+    if (!shorten_path(map, pose, raw_count, blocked, blocked_count, path) &&
+        raw_count <= NAV_MAX_WAYPOINTS) {
+        memcpy(path->points, &smooth_raw[1], raw_count * sizeof(NavPoint));
+        path->count = (uint16_t)raw_count;
+    }
+    if (path->count != 0u && path_accepts_blocks(pose, path, blocked, blocked_count)) return true;
     path->count = 0u;
     return false;
 }
@@ -336,12 +451,12 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
         AmrMapCell(map, sx, sy) == AMR_CELL_OCCUPIED) return AMR_PLAN_NONE;
 
     init_footprint();
-    if (AmrMapCell(map, gx, gy) == AMR_CELL_FREE &&
-        hypotf(goal.x_m - pose->x_m, goal.y_m - pose->y_m) <= DIRECT_GOAL_RANGE_M) {
+    /* A fully observed straight line skips A*. Unknown cells wait for the search. */
+    if (AmrMapCell(map, gx, gy) == AMR_CELL_FREE) {
         path->count = 1u;
         path->points[0] = goal;
-        if (AmrPlanPathClear(map, pose, path, 0u) &&
-            (blocked_count == 0u || AmrPlanPathAvoids(pose, path, 0u, blocked, blocked_count))) {
+        if (path_is_clear(map, pose, path, 0u, false) &&
+            path_accepts_blocks(pose, path, blocked, blocked_count)) {
             return AMR_PLAN_GOAL;
         }
         path->count = 0u;
@@ -350,12 +465,14 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
     build_clearance(map);
     unsigned start = cell_index(sx, sy);
     unsigned target = cell_index(gx, gy);
-    bool target_clear = bits_has(&clearance, target) && AmrMapCell(map, gx, gy) == AMR_CELL_FREE &&
+    const AmrCell goal_cell = AmrMapCell(map, gx, gy);
+    bool target_clear = bits_has(&clearance, target) && goal_cell != AMR_CELL_OCCUPIED &&
                         footprint_clear(map, goal, gx, gy);
     if (!target_clear && !allow_frontiers) return AMR_PLAN_NONE;
 
     memset(&closed, 0, sizeof closed);
     memset(open, 0, sizeof open);
+    hot_reset();
     unsigned bucket = 0;
     bits_add(&open[0], start);
     int priority = manhattan(sx, sy, gx, gy);
@@ -368,10 +485,13 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
     for (;;) {
         unsigned cell;
         unsigned skipped = 0;
-        while (!bits_first(&open[bucket], &cell)) {
-            if (++skipped == OPEN_BUCKETS) break;
-            bucket = (bucket + 1u) % OPEN_BUCKETS;
-            priority += 2;
+        if (!hot_pop(bucket, &cell)) {
+            while (!bits_first(&open[bucket], &cell)) {
+                if (++skipped == OPEN_BUCKETS) break;
+                bucket = (bucket + 1u) % OPEN_BUCKETS;
+                priority += 2;
+                hot_reset();
+            }
         }
         /* Frontier score adds a nonnegative goal distance to the queue priority. */
         if (skipped == OPEN_BUCKETS || (!target_clear && priority > best_score)) break;
@@ -380,7 +500,7 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
         int x = (int)(cell % AMR_MAP_SIZE);
         int y = (int)(cell / AMR_MAP_SIZE);
         if (cell == target && target_clear) {
-            return build_path(path, pose, start, cell, goal, blocked, blocked_count) ?
+            return build_path(map, path, pose, start, cell, goal, blocked, blocked_count) ?
                    AMR_PLAN_GOAL : AMR_PLAN_NONE;
         }
 
@@ -398,11 +518,15 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
             int ny = y + dy[i];
             if (!inside_clearance_border(nx, ny)) continue;
             unsigned neighbor = cell_index(nx, ny);
+            const AmrCell next_cell = AmrMapCell(map, nx, ny);
             if (bits_has(&closed, neighbor) || !bits_has(&clearance, neighbor) ||
-                AmrMapCell(map, nx, ny) != AMR_CELL_FREE ||
+                next_cell == AMR_CELL_OCCUPIED ||
                 step_blocked((AmrPlanBlockedStep){(uint16_t)cell, (uint8_t)i}, blocked, blocked_count)) continue;
+            /* Unknown space costs the same as the wall margin, so a known free
+             * corridor wins, but an unscanned goal is still reachable. */
+            const bool known_preferred = next_cell == AMR_CELL_FREE && bits_has(&preferred, neighbor);
             unsigned next_offset = (manhattan(nx, ny, gx, gy) < h ? 0u : 1u) +
-                                   (bits_has(&preferred, neighbor) ? 0u : 1u);
+                                   (known_preferred ? 0u : 1u);
             unsigned offset = 0;
             for (; offset < OPEN_BUCKETS; ++offset) {
                 unsigned candidate = (bucket + offset) % OPEN_BUCKETS;
@@ -413,10 +537,11 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
             if (offset <= next_offset) continue;
             set_parent(neighbor, i ^ 1u);
             bits_add(&open[(bucket + next_offset) % OPEN_BUCKETS], neighbor);
+            if (next_offset == 0u) hot_push(neighbor);
         }
     }
     if (best_frontier == start) return AMR_PLAN_NONE;
-    return build_path(path, pose, start, best_frontier, cell_center(best_frontier),
+    return build_path(map, path, pose, start, best_frontier, cell_center(best_frontier),
                       blocked, blocked_count) ? AMR_PLAN_FRONTIER : AMR_PLAN_NONE;
 }
 
@@ -428,9 +553,11 @@ AmrPlanResult AmrPlanRoute(const AmrMap *map, const NavPose *pose, NavPoint goal
                                rejected_count, NULL, 0u, path);
 }
 
-static bool cell_clear(const AmrMap *map, int x, int y)
+static bool cell_clear(const AmrMap *map, int x, int y, bool allow_unknown)
 {
-    if (!inside_clearance_border(x, y) || AmrMapCell(map, x, y) != AMR_CELL_FREE) return false;
+    const AmrCell cell = AmrMapCell(map, x, y);
+    if (!inside_clearance_border(x, y) || cell == AMR_CELL_OCCUPIED) return false;
+    if (!allow_unknown && cell != AMR_CELL_FREE) return false;
     for (int row = -footprint.hard_cells; row <= footprint.hard_cells; ++row) {
         int half_width = footprint.hard[absolute(row)];
         for (int col = -half_width; col <= half_width; ++col) {
@@ -440,13 +567,14 @@ static bool cell_clear(const AmrMap *map, int x, int y)
     return true;
 }
 
-bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
-                      const NavPath *path, uint16_t waypoint_index)
+static bool path_is_clear(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                          uint16_t waypoint_index, bool allow_unknown)
 {
     int x, y;
     if (map == NULL || !valid_path(pose, path, waypoint_index) ||
         !AmrMapWorldToCell(pose->x_m, pose->y_m, &x, &y) ||
-        AmrMapCell(map, x, y) == AMR_CELL_OCCUPIED) return false;
+        AmrMapCell(map, x, y) == AMR_CELL_OCCUPIED ||
+        (!allow_unknown && AmrMapCell(map, x, y) != AMR_CELL_FREE)) return false;
 
     init_footprint();
     NavPoint from = {pose->x_m, pose->y_m};
@@ -470,12 +598,21 @@ bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
             }
             if (!footprint_clear(map, at, nx, ny)) return false;
             if (nx == x && ny == y) continue;
-            if (nx != x && ny != y && (!cell_clear(map, x, ny) || !cell_clear(map, nx, y))) return false;
-            if (!cell_clear(map, nx, ny)) return false;
+            if (nx != x && ny != y &&
+                (!cell_clear(map, x, ny, allow_unknown) || !cell_clear(map, nx, y, allow_unknown))) {
+                return false;
+            }
+            if (!cell_clear(map, nx, ny, allow_unknown)) return false;
             x = nx;
             y = ny;
         }
         from = to;
     }
     return true;
+}
+
+bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
+                      const NavPath *path, uint16_t waypoint_index)
+{
+    return path_is_clear(map, pose, path, waypoint_index, true);
 }

@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define TWO_PI 6.28318530718f
-#define MIN_RANGE_MM 120U
+#define MIN_RANGE_MM AMR_LIDAR_MIN_MAP_MM
 #define MAX_RANGE_MM 12000U
 #define TRACE_LIMIT_MM 6000U
 #define ICP_LIMIT_MM 3500U
@@ -40,6 +40,8 @@ typedef struct {
     float squared_error;
     unsigned pairs;
 } IcpSystem;
+
+static bool rear_body_return(unsigned bin, uint16_t range_mm);
 
 static float squared_norm(NavPoint v)
 {
@@ -114,7 +116,7 @@ static unsigned select_points(const AmrScan *scan, LocalPoint *points, unsigned 
         const uint16_t distance = scan->distance_mm[bin];
         const bool valid = distance >= MIN_RANGE_MM && distance <= MAX_RANGE_MM;
         *valid_bins += valid;
-        if (valid && distance <= ICP_LIMIT_MM) {
+        if (valid && distance <= ICP_LIMIT_MM && !rear_body_return(bin, distance)) {
             const float range = 0.001f * distance;
             const LocalPoint point = {.point = {range * direction.x_m + 0.001f * AMR_LIDAR_FORWARD_MM,
                                                 range * direction.y_m - 0.001f * AMR_LIDAR_RIGHT_MM},
@@ -124,8 +126,10 @@ static unsigned select_points(const AmrScan *scan, LocalPoint *points, unsigned 
             } else if (distance < previous_distance) {
                 points[count - 1U] = point;
             }
+            previous_distance = distance;
+        } else {
+            previous_distance = 0U;
         }
-        previous_distance = valid && distance <= ICP_LIMIT_MM ? distance : 0U;
         next_direction(&direction);
     }
     return count;
@@ -343,6 +347,16 @@ static void save_reference(AmrMap *map, const LocalPoint *points,
     }
 }
 
+/* Body-frame bin 0 faces the nose. A short return around the tail is not mapped. */
+static bool rear_body_return(unsigned bin, uint16_t range_mm)
+{
+    if (range_mm > AMR_MAP_REAR_IGNORE_MM) return false;
+    const unsigned rear = AMR_SCAN_BINS / 2u;
+    const unsigned half = AMR_MAP_REAR_HALF_DEG * AMR_SCAN_BINS / 360u;
+    const unsigned delta = bin > rear ? bin - rear : rear - bin;
+    return delta <= half || AMR_SCAN_BINS - delta <= half;
+}
+
 static void mark_cell(uint8_t *mask, int x, int y)
 {
     const unsigned index = (unsigned)(y * AMR_MAP_SIZE + x);
@@ -376,21 +390,41 @@ static void trace_ray(AmrMap *map, int x, int y, int end_x, int end_y, bool hit)
     }
 }
 
-static void integrate_scan(AmrMap *map, const AmrScan *scan, float yaw, NavPoint origin, int x, int y)
+static void integrate_scan(AmrMap *map, const AmrScan *scan, float yaw, float yaw_travel,
+                           float x_travel, float y_travel, NavPoint origin, int x, int y)
 {
+    const float bin_rad = TWO_PI / (float)AMR_SCAN_BINS;
+    const unsigned bin_q6 = NAV_LIDAR_FULL_TURN_Q6 / AMR_SCAN_BINS;
     memset(map->free_mask, 0, sizeof map->free_mask);
     memset(map->hit_mask, 0, sizeof map->hit_mask);
-    NavPoint direction = {cosf(yaw), sinf(yaw)};
     for (unsigned i = 0; i < AMR_SCAN_BINS; ++i) {
         const uint16_t range = scan->distance_mm[i];
-        if (range >= MIN_RANGE_MM && range <= MAX_RANGE_MM) {
+        if (range >= MIN_RANGE_MM && range <= MAX_RANGE_MM && !rear_body_return(i, range)) {
             const bool hit = range <= TRACE_LIMIT_MM;
             const float distance = 0.001f * (hit ? range : TRACE_LIMIT_MM);
-            const int end_x = grid_coordinate(origin.x_m + distance * direction.x_m);
-            const int end_y = grid_coordinate(origin.y_m + distance * direction.y_m);
-            trace_ray(map, x, y, end_x, end_y, hit);
+            /* Bin i looks i * 2.5° left of the nose. The scanner reaches that
+             * bearing when its raw angle is the front bearing minus this angle.
+             * Use the heading at that moment so a straight wall stays straight. */
+            const unsigned body_q6 = i * bin_q6;
+            const unsigned raw_q6 = (PART2_LIDAR_FRONT_Q6 + NAV_LIDAR_FULL_TURN_Q6 - body_q6) %
+                                    NAV_LIDAR_FULL_TURN_Q6;
+            const float fraction = (float)raw_q6 / (float)NAV_LIDAR_FULL_TURN_Q6;
+            const float shift = fraction - 0.5f;
+            const float beam = yaw + yaw_travel * shift + (float)i * bin_rad;
+            const float sensor_x = origin.x_m + x_travel * shift;
+            const float sensor_y = origin.y_m + y_travel * shift;
+            const float hit_x = sensor_x + distance * cosf(beam);
+            const float hit_y = sensor_y + distance * sinf(beam);
+            const int end_x = grid_coordinate(hit_x);
+            const int end_y = grid_coordinate(hit_y);
+            int from_x = grid_coordinate(sensor_x);
+            int from_y = grid_coordinate(sensor_y);
+            if (!inside(from_x, from_y)) {
+                from_x = x;
+                from_y = y;
+            }
+            trace_ray(map, from_x, from_y, end_x, end_y, hit);
         }
-        next_direction(&direction);
     }
     /* Count each cell only once per scan. A hit takes priority over rays that
      * traverse the same cell at a different angle. */
@@ -419,7 +453,8 @@ static void integrate_scan(AmrMap *map, const AmrScan *scan, float yaw, NavPoint
     }
 }
 
-bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving)
+bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
+                  float x_travel_m, float y_travel_m, float yaw_travel_rad)
 {
     int x, y;
     if (!isfinite(pose->yaw_rad) || !AmrMapWorldToCell(pose->x_m, pose->y_m, &x, &y)) {
@@ -446,7 +481,7 @@ bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving)
     }
     const NavPoint sensor = NavLidarOrigin(pose);
     if (!AmrMapWorldToCell(sensor.x_m, sensor.y_m, &x, &y)) return false;
-    integrate_scan(map, scan, pose->yaw_rad, sensor, x, y);
+    integrate_scan(map, scan, pose->yaw_rad, yaw_travel_rad, x_travel_m, y_travel_m, sensor, x, y);
     save_reference(map, points, count, pose);
     ++map->scans;
     return true;

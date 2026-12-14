@@ -147,7 +147,13 @@ typedef struct {
     uint32_t sequence, origin_revision;
     uint8_t fault;
 } PathMessage;
-typedef struct { AmrScan scan; NavPose odom; uint32_t tick; bool moving; } ScanMessage;
+typedef struct {
+    AmrScan scan;
+    NavPose odom;
+    float x_travel, y_travel, yaw_travel;
+    uint32_t tick;
+    bool moving;
+} ScanMessage;
 typedef struct { uint32_t revision; int16_t x_cell, y_cell, heading_deg; } MazeOrigin;
 enum { AMR_IDLE, AMR_OUTBOUND, AMR_AT_EXIT, AMR_RETURN, AMR_COMPLETE, AMR_STOPPED, AMR_FAILED,
        AMR_GOTO, AMR_RECOVERING };
@@ -803,7 +809,7 @@ static bool lidar_copy_finished_half(LidarChunk_t chunk, uint8_t *out)
 /* ================= 点云：解析 + 经蓝牙上发 =================
    5 字节一个样点：b0 = S/!S/quality，b1 = C+angle[14:8]，b2 = angle[7:0]，
    b3 = dist[7:0]，b4 = dist[15:8]（dist_q2，单位 1/4 mm）。
-   按 5 度一个桶累积成 72 个角度桶，每两圈发布整圈快照：
+   按 5 度一个桶累积成 72 个角度桶，每圈发布整圈快照：
      S <起始角度> <d0> ... <d11>     12 个桶一包，共 6 包
    距离单位 mm，0 表示该角度无回波。ASCII 格式由遥测任务发送。 */
 #define MAP_BINS      72
@@ -813,6 +819,8 @@ static bool lidar_copy_finished_half(LidarChunk_t chunk, uint8_t *out)
 static const uint8_t MAP_DESC[7] = {0xA5u, 0x5Au, 0x05u, 0x00u, 0x00u, 0x40u, 0x81u};
 static uint16_t map_bin[MAP_BINS];      /* 每个 5 度桶最近的有效回波，单位 mm */
 static uint16_t map_latest[MAP_BINS];
+typedef struct { int x_mm, y_mm, th_cdeg; } ScanAnchor;
+static ScanAnchor map_anchor0, map_anchor1;
 static AmrScan slam_bins;
 static NavPose sweep_start;
 static uint32_t sweep_origin_revision;
@@ -823,8 +831,13 @@ static volatile uint8_t map_lock;      /* 最近收到有效测距帧 */
 static uint8_t  map_didx   = 0;         /* 描述符匹配进度 */
 static uint8_t  map_smp[5];
 static uint8_t  map_slen   = 0;
-static uint8_t  map_skip   = 0;         /* 隔圈发送 */
 static NavLidarGuard lidar_guard;
+
+static ScanAnchor scan_anchor(NavPose pose)
+{
+    return (ScanAnchor){(int)lroundf(pose.x_m * 1000.0f), (int)lroundf(pose.y_m * 1000.0f),
+                        (int)lroundf(pose.yaw_rad * 572.957795f)};
+}
 
 static void dma_send(USART_TypeDef *port, DMA_Stream_TypeDef *stream, uint8_t *owned, uint32_t flags)
 {
@@ -859,18 +872,27 @@ static void flush_telemetry(void)
 static void map_send_scan(uint32_t origin_revision)
 {
     uint16_t bins[MAP_BINS];
+    ScanAnchor start_pose, end_pose;
     char buf[96];
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
     const bool pending = map_pending && maze_origin.revision == origin_revision;
     if (pending) {
         memcpy(bins, map_latest, sizeof bins);
+        start_pose = map_anchor0;
+        end_pose = map_anchor1;
         map_pending = false;
     }
     __set_PRIMASK(mask);
     if (!pending) {
         return;
     }
+    /* Pose at the beginning and end of this revolution, so the page does not
+     * draw the sweep at the pose that arrives after the car has moved. */
+    int n = snprintf(buf, sizeof buf, "L %d %d %d %d %d %d\r\n",
+                     start_pose.x_mm, start_pose.y_mm, start_pose.th_cdeg,
+                     end_pose.x_mm, end_pose.y_mm, end_pose.th_cdeg);
+    if (n > 0 && (size_t)n < sizeof buf) uart4_tx_bytes((const uint8_t *)buf, (uint16_t)n);
 
     for (uint8_t k = 0; k < (uint8_t)(MAP_BINS / MAP_PKT_BINS); k++) {
         int n = snprintf(buf, sizeof buf, "S %u", (unsigned)(k * MAP_PKT_BINS * MAP_BIN_DEG));
@@ -896,7 +918,6 @@ static void reset_lidar_parser(void)
     map_lock = 0u;
     map_didx = 0u;
     map_slen = 0u;
-    map_skip = 0u;
     map_complete_revolution = false;
     memset(map_bin, 0, sizeof map_bin);
     memset(&slam_bins, 0, sizeof slam_bins);
@@ -906,6 +927,7 @@ static void publish_lidar_revolution(uint32_t tick)
 {
     taskENTER_CRITICAL();
     const NavPose end = raw_pose;
+    const NavTransform transform = map_transform;
     const int16_t ticks_l = nav_report.ticks_l, ticks_r = nav_report.ticks_r;
     const uint32_t origin_revision = maze_origin.revision;
     taskEXIT_CRITICAL();
@@ -918,26 +940,30 @@ static void publish_lidar_revolution(uint32_t tick)
         latest_scan.odom = (NavPose){ (sweep_start.x_m + end.x_m) * 0.5f,
                                      (sweep_start.y_m + end.y_m) * 0.5f,
                                      sweep_start.yaw_rad + turn * 0.5f };
+        latest_scan.x_travel = end.x_m - sweep_start.x_m;
+        latest_scan.y_travel = end.y_m - sweep_start.y_m;
+        latest_scan.yaw_travel = turn;
         latest_scan.tick = tick;
         latest_scan.moving = abs((int16_t)(ticks_l - sweep_ticks_l)) >= 2 ||
                              abs((int16_t)(ticks_r - sweep_ticks_r)) >= 2;
         scan_pending = true;
         taskEXIT_CRITICAL();
     }
+    if (same_origin) {
+        map_anchor0 = scan_anchor(NavMapPose(sweep_start, transform));
+        map_anchor1 = scan_anchor(NavMapPose(end, transform));
+    }
     sweep_start = end;
     sweep_origin_revision = origin_revision;
     sweep_ticks_l = ticks_l;
     sweep_ticks_r = ticks_r;
     if (same_origin) {
-        map_skip ^= 1u;
-        if (map_skip != 0u) {
-            uint32_t mask = __get_PRIMASK();
-            __disable_irq();
-            memcpy(map_latest, map_bin, sizeof map_latest);
-            map_pending = true;
-            __set_PRIMASK(mask);
-            ++s_scan_frames;
-        }
+        uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        memcpy(map_latest, map_bin, sizeof map_latest);
+        map_pending = true;
+        __set_PRIMASK(mask);
+        ++s_scan_frames;
     }
     memset(map_bin, 0, sizeof map_bin);
     memset(&slam_bins, 0, sizeof slam_bins);
@@ -984,6 +1010,8 @@ static void lidar_parse(const uint8_t *p, uint16_t n, uint32_t tick_ms)
                 const uint8_t quality = s0 >> 2;
                 uint16_t dmm = (uint16_t)(dq2 >> 2);
                 if (dq2 != 0u && dmm == 0u) dmm = 1u;
+                dmm = NavLidarCorrectRange(dmm);
+                if (dmm > 0u && dmm < AMR_LIDAR_MIN_MAP_MM) dmm = 0u;
                 const bool map_usable = NavLidarObserve(&lidar_guard, ang, dmm, quality, sync == 1u,
                                                         tick_ms, PART2_LIDAR_FRONT_Q6);
                 if (sync == 1u) publish_lidar_revolution(tick_ms);
@@ -1171,8 +1199,13 @@ static bool update_slam(AmrStatus *status)
     taskEXIT_CRITICAL();
     if (!pending) return false;
 
+    const float align = cosf(map_transform.yaw_rad);
+    const float cross = sinf(map_transform.yaw_rad);
+    const float x_travel = align * frame.x_travel - cross * frame.y_travel;
+    const float y_travel = cross * frame.x_travel + align * frame.y_travel;
     NavPose matched = NavMapPose(frame.odom, map_transform);
-    if (!AmrMapUpdate(&occupancy, &frame.scan, &matched, frame.moving)) return false;
+    if (!AmrMapUpdate(&occupancy, &frame.scan, &matched, frame.moving,
+                      x_travel, y_travel, frame.yaw_travel)) return false;
     const NavTransform correction = NavAlignPose(frame.odom, matched);
     taskENTER_CRITICAL();
     map_transform = correction;
@@ -1240,8 +1273,13 @@ static bool route_start_observed(const NavLidarStatus *scan, const NavPose *pose
     const NavTrackStatus result = NavTrackStep(&tracker, path, pose, TRACK_MM * 0.001f,
                                                0.010f, &left, &right);
     if (result != NAV_TRACK_RUNNING) return result == NAV_TRACK_ARRIVED;
+#if AMR_ENABLE_LIDAR_ESTOP
     const NavMotion motion = NavDriveMotion(left, right);
     return NavLidarHazard(scan, motion).distance_mm == 0u && NavLidarDirectionObserved(scan, motion);
+#else
+    (void)scan;
+    return true;
+#endif
 }
 
 static AmrPlanResult plan_mission_route(const NavPose *pose, NavPoint goal, uint8_t leg,
@@ -1249,16 +1287,7 @@ static AmrPlanResult plan_mission_route(const NavPose *pose, NavPoint goal, uint
                                         const AmrPlanBlockedStep *blocked, uint8_t blocked_count,
                                         NavPath *path)
 {
-    /* Try the direct return first so a straight outbound leg can be reversed. */
-    if (leg == AMR_RETURN) {
-        int x, y;
-        path->count = 1u;
-        path->points[0] = goal;
-        if (AmrMapWorldToCell(goal.x_m, goal.y_m, &x, &y) &&
-            AmrMapCell(&occupancy, x, y) == AMR_CELL_FREE &&
-            AmrPlanPathClear(&occupancy, pose, path, 0u) &&
-            AmrPlanPathAvoids(pose, path, 0u, blocked, blocked_count)) return AMR_PLAN_GOAL;
-    }
+    /* Known-free straight lines are taken inside the planner. Unknown goals remain reachable. */
     AmrPlanResult result = AmrPlanRouteAvoiding(&occupancy, pose, goal, leg == AMR_OUTBOUND,
                                                frontiers, frontier_count, blocked, blocked_count, path);
     if (result != AMR_PLAN_NONE && !AmrPlanPathClear(&occupancy, pose, path, 0u)) return AMR_PLAN_NONE;
@@ -1438,6 +1467,8 @@ static void Task_Plan(void *arg)
                     status.reason = AMR_CONTROL_FAULT;
                 } else if (control.state == NAV_RUNNING && new_map &&
                            !AmrPlanPathClear(&occupancy, &start, &route.path, control.index)) {
+                    /* A newly mapped wall blocks this route. Stop and plan around it.
+                     * This is the occupancy grid, not the near-lidar brake. */
                     (void)queue_path(&route, 'I');
                     running_sequence = 0u;
                     status.state = AMR_RECOVERING;
@@ -1600,7 +1631,9 @@ static void Task_Ctrl(void *arg)
     bool had_imu = false;
     bool was_driving = false, braking = false;
     uint32_t brake_started = 0u;
+#if AMR_ENABLE_ENCODER_STALL_STOP
     uint32_t left_motion = microseconds(), right_motion = left_motion;
+#endif
 
     for (;;) {
         wait_period(&tick, 10u);
@@ -1674,7 +1707,9 @@ static void Task_Ctrl(void *arg)
                 report.state = PART2_ENABLE_MOTORS ? NAV_RUNNING : NAV_BENCH;
             }
             started = now;
+#if AMR_ENABLE_ENCODER_STALL_STOP
             left_motion = right_motion = now;
+#endif
             had_imu = false;
             manual_done = 0.0f;
             NavResetTracker(&tracker);
@@ -1696,7 +1731,9 @@ static void Task_Ctrl(void *arg)
                 report.fault = had_imu ? FAULT_IMU : FAULT_NONE;
             } else {
                 if (!had_imu) {
+#if AMR_ENABLE_ENCODER_STALL_STOP
                     left_motion = right_motion = now;
+#endif
                     started = now;
                     had_imu = true;
                 }
@@ -1729,6 +1766,7 @@ static void Task_Ctrl(void *arg)
         }
         if (PART2_ENABLE_MOTORS && report.state == NAV_RUNNING) {
             report.motion = (uint8_t)NavDriveMotion(left, right);
+#if AMR_ENABLE_LIDAR_ESTOP
             taskENTER_CRITICAL();
             const NavLidarStatus scan = lidar_status;
             taskEXIT_CRITICAL();
@@ -1756,15 +1794,22 @@ static void Task_Ctrl(void *arg)
                 report.state = NAV_FAULT;
                 report.fault = FAULT_MAP_STALE;
             }
+#else
+            if (autonomous && osKernelGetTickCount() - mission.scan_tick > AMR_SCAN_STALE_MS) {
+                report.state = NAV_FAULT;
+                report.fault = FAULT_MAP_STALE;
+            }
+#endif
         }
         if (PART2_ENABLE_MOTORS && report.state == NAV_RUNNING) {
             const float fastest = fmaxf(fabsf(left), fabsf(right));
-            const float speed_cap = 0.05f + (AMR_WHEEL_LIMIT_MPS - 0.05f) * s_mv1 / 3300.0f;
+            const float speed_cap = 0.10f + (AMR_WHEEL_LIMIT_MPS - 0.10f) * s_mv1 / 3300.0f;
             if (fastest > speed_cap) {
                 const float scale = speed_cap / fastest;
                 left *= scale;
                 right *= scale;
             }
+#if AMR_ENABLE_ENCODER_STALL_STOP
             if (dl != 0.0f || fabsf(left) < 0.040f) left_motion = now;
             if (dr != 0.0f || fabsf(right) < 0.040f) right_motion = now;
             const bool left_stalled = now - left_motion > 800000u;
@@ -1774,6 +1819,7 @@ static void Task_Ctrl(void *arg)
                 report.fault = left_stalled ?
                     (right_stalled ? FAULT_STALL_BOTH : FAULT_STALL_LEFT) : FAULT_STALL_RIGHT;
             }
+#endif
         }
         timing_end(TIME_TRACK, track_start);
 
@@ -1981,9 +2027,14 @@ static void Task_Tx(void *arg)
             transmit_line(line, n, sizeof line);
             const bool fresh = lidar_receiving && NavLidarFresh(&scan, osKernelGetTickCount());
             const NavMotion motion = (NavMotion)report.motion;
+#if AMR_ENABLE_LIDAR_ESTOP
             const NavLidarHit obstacle = NavLidarHazard(&scan, motion == NAV_MOTION_IDLE ? NAV_MOTION_FORWARD : motion);
+            const unsigned blocked = fresh && obstacle.distance_mm != 0u;
+#else
+            const unsigned blocked = 0u;
+#endif
             n = snprintf(line, sizeof line, "O %u %u %u %u %d %d %u %d\r\n", (unsigned)fresh,
-                         (unsigned)(fresh && obstacle.distance_mm != 0u),
+                         blocked,
                          fresh ? (unsigned)scan.nearest.distance_mm : 0u,
                          (unsigned)report.obstacle_stop.distance_mm,
                          fresh && scan.nearest.distance_mm ? (int)scan.nearest.angle_q6 : -1,
@@ -2020,7 +2071,7 @@ static void Task_Tx(void *arg)
             stat = (stat + 1u) % TIMING_COUNT;
         }
         if (sequence % 4u == 3u) map_send_scan(origin.revision);
-        if (sequence % 4u == 1u || sequence % 4u == 2u) {
+        if (sequence % 4u != 3u) {
             taskENTER_CRITICAL();
             if (maze_origin.revision == origin.revision && grid_version != grid_consumed) {
                 const uint8_t row_number = grid_row_number;

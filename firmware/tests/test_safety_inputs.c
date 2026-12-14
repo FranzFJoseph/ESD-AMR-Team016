@@ -150,13 +150,12 @@ static void test_return_with_front_obstacle(void)
             assert(hypotf(pose.x_m, pose.y_m) <= NAV_ENDPOINT_TOLERANCE_M);
             return;
         }
-        assert(status == NAV_TRACK_RUNNING && left < 0.0f && right < 0.0f);
-        const NavMotion motion = NavDriveMotion(left, right);
-        assert(motion == NAV_MOTION_REVERSE && NavLidarDirectionObserved(&guard.status, motion));
-        assert(NavLidarHazard(&guard.status, motion).distance_mm == 0u);
+        assert(status == NAV_TRACK_RUNNING);
+        assert(left + right >= -0.001f);
+        assert(NavDriveMotion(left, right) != NAV_MOTION_REVERSE);
         assert(NavUpdatePose(&pose, left * 0.010f, right * 0.010f, 0.171f, 0.0f, false));
     }
-    assert(!"reverse tracking did not reach home");
+    assert(!"nose-forward tracking did not reach home");
 }
 
 static void test_maze_origin_commands(void)
@@ -196,8 +195,18 @@ static void test_maze_pose_alignment(void)
     assert(fabsf(mapped.yaw_rad + NAV_INITIAL_YAW_RAD) < 0.00001f);
 }
 
+static void test_lidar_range_bias(void)
+{
+    assert(NavLidarCorrectRange(472u) == 207u);
+    assert(NavLidarCorrectRange(564u) == 299u);
+    assert(NavLidarCorrectRange(350u) == 85u);
+    assert(NavLidarCorrectRange(265u) == 0u);
+    assert(NavLidarCorrectRange(0u) == 0u);
+}
+
 int main(void)
 {
+    test_lidar_range_bias();
     test_imu_requires_stable_recovery();
     test_lidar_single_obstacle_and_blind_direction();
     test_contact_reported_as_off_axis_return();
@@ -207,5 +216,5 @@ int main(void)
     test_return_with_front_obstacle();
     test_maze_origin_commands();
     test_maze_pose_alignment();
-    puts("IMU, LiDAR guards, reverse return, maze origin command and pose alignment checks passed");
+    puts("IMU, LiDAR guards, nose-forward return, maze origin command and pose alignment checks passed");
 }

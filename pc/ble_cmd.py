@@ -8,6 +8,10 @@ Block4.5 —— 蓝牙指令终端（交互式）
     py ble_cmd.py --name HC --rt       # 显示每秒遥测
 
 命令（回车即发送，自动补 \\r\\n）：
+    ORIGIN 0 1 90  在起点格 (0,1) 静止且车头朝 +Y 时对齐地图
+    EXIT 1.4 2.1  设置出口格 (2,3) 的地图坐标，单位米
+    START         在收到新起点确认并重新建图后开始任务
+    HOME          返回任务起点
     GOTO 0 1.4   前往目标 (x, y)，单位米
     STOP         立即停
     F300   前进 300 mm        B300   后退 300 mm
@@ -54,9 +58,10 @@ async def run(name_sub, addr, show_rt):
     buf = bytearray()
     last_rt = ["(还没有遥测)"]
     last_nav = ["(还没有导航状态)"]
+    last_origin = None
 
     def on_data(_c, data: bytearray):
-        nonlocal got
+        nonlocal got, last_origin
         got += len(data)
         buf.extend(data)
         while True:
@@ -79,6 +84,10 @@ async def run(name_sub, addr, show_rt):
                 if line != last_nav[0]:
                     print(f"\r[{ts()}] {line}")
                 last_nav[0] = line
+            elif line.startswith("J "):
+                if line != last_origin:
+                    print(f"\r[{ts()}] {line}")
+                    last_origin = line
             elif line.startswith(("P ", "S ", "W ", "T ", "D ")):
                 if show_rt and line.startswith(("T ", "D ")):
                     print(f"\r[{ts()}] {line}")
@@ -89,7 +98,8 @@ async def run(name_sub, addr, show_rt):
         print("[+] 已连接，订阅中 ...")
         await cli.start_notify(FFE1, on_data)
 
-        print("    命令: GOTO 0 1.4 / STOP / F300 / B300 / L90 / R90 / S / st / quit")
+        print("    命令: ORIGIN 0 1 90 / EXIT 1.4 2.1 / START / HOME / GOTO 0 1.4 / STOP")
+        print("          F300 / B300 / L90 / R90 / S / st / quit")
         if not show_rt:
             print("    (遥测默认不刷屏，输入 st 看最新一条；要实时看加 --rt)")
 

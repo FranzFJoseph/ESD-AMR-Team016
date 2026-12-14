@@ -1,4 +1,5 @@
 #include "commands.h"
+#include "amr_config.h"
 #include <string.h>
 
 static const char *skip_space(const char *text)
@@ -10,6 +11,12 @@ static const char *skip_space(const char *text)
 static bool digit(char c)
 {
     return c >= '0' && c <= '9';
+}
+
+static bool keyword(const char *text, const char *word)
+{
+    const size_t size = strlen(word);
+    return strncmp(text, word, size) == 0 && *skip_space(text + size) == '\0';
 }
 
 static const char *read_number(const char *text, unsigned maximum, unsigned decimals, int16_t *out)
@@ -46,15 +53,30 @@ bool ParseVehicleCommand(const char *text, Cmd_t *command)
     Cmd_t parsed = {0};
     text = skip_space(text);
     if (*text == '\0') return false;
-    if ((strncmp(text, "STOP", 4U) == 0 && *skip_space(text + 4) == '\0') ||
-        (*text == 'S' && *skip_space(text + 1) == '\0')) {
+    if (keyword(text, "STOP") || keyword(text, "S")) {
         parsed.kind = 'S';
-    } else if (strncmp(text, "GOTO", 4U) == 0 && skip_space(text + 4) != text + 4) {
-        const char *end = read_number(skip_space(text + 4), 3U, 3U, &parsed.a);
+    } else if (keyword(text, "START")) {
+        parsed.kind = 'A';
+    } else if (keyword(text, "HOME")) {
+        parsed.kind = 'H';
+    } else if (keyword(text, "MODE")) {
+        parsed.kind = 'M';
+    } else if (strncmp(text, "ORIGIN", 6U) == 0 && skip_space(text + 6) != text + 6) {
+        const char *end = read_number(skip_space(text + 6), AMR_MAZE_CELLS - 1u, 0u, &parsed.a);
         if (end == NULL || skip_space(end) == end) return false;
-        end = read_number(skip_space(end), 3U, 3U, &parsed.b);
+        end = read_number(skip_space(end), AMR_MAZE_CELLS - 1u, 0u, &parsed.b);
+        if (end == NULL || skip_space(end) == end) return false;
+        end = read_number(skip_space(end), 270u, 0u, &parsed.heading_deg);
+        if (end == NULL || *skip_space(end) != '\0' || parsed.heading_deg % 90 != 0) return false;
+        parsed.kind = 'Z';
+    } else if ((strncmp(text, "GOTO", 4U) == 0 || strncmp(text, "EXIT", 4U) == 0) &&
+               skip_space(text + 4) != text + 4) {
+        const unsigned maximum = *text == 'E' ? 4U : 3U;
+        const char *end = read_number(skip_space(text + 4), maximum, 3U, &parsed.a);
+        if (end == NULL || skip_space(end) == end) return false;
+        end = read_number(skip_space(end), maximum, 3U, &parsed.b);
         if (end == NULL || *skip_space(end) != '\0') return false;
-        parsed.kind = 'G';
+        parsed.kind = *text == 'E' ? 'X' : 'G';
     } else {
         parsed.kind = *text;
         const bool straight = *text == 'F' || *text == 'B';

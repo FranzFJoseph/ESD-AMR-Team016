@@ -5,7 +5,7 @@ BLE 版实时点云上位机（HC-04BLE / JDY-08 透传模块）
 
 用法：
     py ble_plot.py --name HC
-    py ble_plot.py --addr C4:25:11:06:00:4A
+    py ble_plot.py --addr XX:XX:XX:XX:XX:XX
 
 依赖：
     py -m pip install bleak matplotlib numpy

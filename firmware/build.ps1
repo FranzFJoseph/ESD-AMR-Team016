@@ -2,17 +2,16 @@
 param(
     [string] $ToolchainBin,
     [switch] $EnableMotors,
-    [switch] $EnableAvoidance,
-    [double] $WheelMm,
-    [double] $TrackMm,
-    [int] $LeftCpr,
-    [int] $RightCpr,
-    [ValidateSet(-1, 1)][int] $LeftEncoderSign = 1,
-    [ValidateSet(-1, 1)][int] $RightEncoderSign = -1,
+    [double] $WheelMm = 68,
+    [double] $TrackMm = 171,
+    [int] $LeftCpr = 1664,
+    [int] $RightCpr = 1621,
+    [ValidateSet(-1, 1)][int] $LeftEncoderSign,
+    [ValidateSet(-1, 1)][int] $RightEncoderSign,
     [ValidateSet(-1, 1)][int] $LeftMotorSign = -1,
     [ValidateSet(-1, 1)][int] $RightMotorSign = 1,
     [ValidateSet(-1, 1)][int] $ImuSign = 1,
-    [double] $LidarFrontDeg = [double]::NaN
+    [double] $LidarFrontDeg
 )
 $ErrorActionPreference = 'Stop'
 if ($EnableMotors -and (
@@ -59,15 +58,15 @@ try {
         $frontQ6 = [int][Math]::Round(64 * $LidarFrontDeg) % 23040
         $flags += "-DPART2_LIDAR_FRONT_Q6=$frontQ6"
     }
+    if ($PSBoundParameters.ContainsKey('LeftEncoderSign')) { $flags += "-DPART2_ENCODER_L=$LeftEncoderSign" }
+    if ($PSBoundParameters.ContainsKey('RightEncoderSign')) { $flags += "-DPART2_ENCODER_R=$RightEncoderSign" }
     if ($EnableMotors) {
         $culture = [Globalization.CultureInfo]::InvariantCulture
         $wheelValue = $WheelMm.ToString('0.0000', $culture)
         $trackValue = $TrackMm.ToString('0.0000', $culture)
-        if ($EnableAvoidance) { $flags += '-DPART2_ENABLE_AVOIDANCE=1' }
         $flags += @('-DPART2_ENABLE_MOTORS=1',
             "-DPART2_WHEEL_MM=${wheelValue}f", "-DPART2_TRACK_MM=${trackValue}f",
             "-DPART2_CPR_L=$LeftCpr", "-DPART2_CPR_R=$RightCpr",
-            "-DPART2_ENCODER_L=$LeftEncoderSign", "-DPART2_ENCODER_R=$RightEncoderSign",
             "-DPART2_MOTOR_L=$LeftMotorSign", "-DPART2_MOTOR_R=$RightMotorSign",
             "-DPART2_IMU_SIGN=$ImuSign")
     }
@@ -79,11 +78,11 @@ try {
         $object = "$out/obj/$($source.BaseName).o"
         $cFlags = @()
         if ($source.Extension -eq '.c') { $cFlags = @('-std=gnu11','-Werror=implicit-function-declaration') }
-        if ($source.Name -in 'main.c','nav.c','commands.c','imu_heading.c') { $cFlags += @('-Wall','-Wextra','-Werror') }
+        if ($source.Name -in 'main.c','nav.c','commands.c','imu_heading.c','amr_map.c','amr_plan.c') { $cFlags += @('-Wall','-Wextra','-Werror') }
         Invoke-Tool 'gcc' ($flags + $cFlags + @('-c',$relative,'-o',$object))
         $objects.Add($object)
     }
-    $base = "$out/Block45_Part2"
+    $base = "$out/EBU6470U_AMR"
     Invoke-Tool 'gcc' ($arch + @('--specs=nano.specs','--specs=nosys.specs',
         '-TSTM32F446RETX_FLASH.ld',"-Wl,--gc-sections,-Map=$base.map",
         '-o',"$base.elf") + $objects + @('-lm'))

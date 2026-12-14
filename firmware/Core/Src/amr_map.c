@@ -1,0 +1,453 @@
+#include "amr_map.h"
+#include "amr_config.h"
+
+#include <math.h>
+#include <string.h>
+
+#define TWO_PI 6.28318530718f
+#define MIN_RANGE_MM 120U
+#define MAX_RANGE_MM 12000U
+#define TRACE_LIMIT_MM 6000U
+#define ICP_LIMIT_MM 3500U
+#define ICP_MIN_PAIRS 12U
+#define ICP_ITERATIONS 5U
+#define ICP_PAIR_LIMIT_M 0.22f
+#define ICP_NORMAL_GAP_M 0.26f
+#define ICP_NORMAL_COS 0.9063078f
+#define ICP_INLIER_M 0.045f
+#define ICP_MAX_RMS_M 0.055f
+#define ICP_MAX_TRANSLATION_M 0.12f
+#define ICP_MAX_ROTATION_RAD 0.105f
+#define ICP_RELIABLE_STEP_M 0.002f
+#define ICP_MAX_TURN_STEP_M 0.012f
+#define ICP_RELIABLE_TURN_RAD 0.035f
+#define BIN_COS 0.99904822158f
+#define BIN_SIN 0.04361938737f
+#define EVIDENCE_MAX 12
+#define EVIDENCE_MIN (-EVIDENCE_MAX)
+#define EVIDENCE_HIT 4
+#define EVIDENCE_FREE (-2)
+
+typedef struct {
+    NavPoint point;
+    NavPoint normal;
+    uint8_t bin;
+} LocalPoint;
+
+typedef struct {
+    float xx, xy, xt, yy, yt, tt;
+    float x, y, t;
+    float squared_error;
+    unsigned pairs;
+} IcpSystem;
+
+static float squared_norm(NavPoint v)
+{
+    return v.x_m * v.x_m + v.y_m * v.y_m;
+}
+
+static NavPoint difference(NavPoint a, NavPoint b)
+{
+    return (NavPoint){a.x_m - b.x_m, a.y_m - b.y_m};
+}
+
+static void next_direction(NavPoint *direction)
+{
+    const NavPoint d = *direction;
+    *direction = (NavPoint){BIN_COS * d.x_m - BIN_SIN * d.y_m,
+                           BIN_SIN * d.x_m + BIN_COS * d.y_m};
+}
+
+void AmrMapReset(AmrMap *map)
+{
+    memset(map, 0, sizeof *map);
+}
+
+static bool inside(int x, int y)
+{
+    return x >= 0 && x < AMR_MAP_SIZE && y >= 0 && y < AMR_MAP_SIZE;
+}
+
+static int grid_coordinate(float position_m)
+{
+    return (int)floorf((position_m - AMR_MAP_ORIGIN_M) / AMR_CELL_M);
+}
+
+bool AmrMapWorldToCell(float x_m, float y_m, int *x, int *y)
+{
+    if (!isfinite(x_m) || !isfinite(y_m) ||
+        x_m < AMR_MAP_ORIGIN_M || x_m >= AMR_MAP_LIMIT_M ||
+        y_m < AMR_MAP_ORIGIN_M || y_m >= AMR_MAP_LIMIT_M) {
+        return false;
+    }
+    *x = grid_coordinate(x_m);
+    *y = grid_coordinate(y_m);
+    return inside(*x, *y);
+}
+
+NavPoint AmrMapCellCenter(int x, int y)
+{
+    return (NavPoint){AMR_MAP_ORIGIN_M + ((float)x + 0.5f) * AMR_CELL_M,
+                      AMR_MAP_ORIGIN_M + ((float)y + 0.5f) * AMR_CELL_M};
+}
+
+AmrCell AmrMapCell(const AmrMap *map, int x, int y)
+{
+    if (!inside(x, y)) {
+        return AMR_CELL_OCCUPIED;
+    }
+    const int evidence = map->evidence[y * AMR_MAP_SIZE + x];
+    if (evidence >= 3) {
+        return AMR_CELL_OCCUPIED;
+    }
+    return evidence <= EVIDENCE_FREE ? AMR_CELL_FREE : AMR_CELL_UNKNOWN;
+}
+
+/* One of each two adjacent angular bins, choosing the shorter valid return. */
+static unsigned select_points(const AmrScan *scan, LocalPoint *points, unsigned *valid_bins)
+{
+    unsigned count = 0;
+    *valid_bins = 0;
+    NavPoint direction = {1.0f, 0.0f};
+    uint16_t previous_distance = 0U;
+    for (unsigned bin = 0; bin < AMR_SCAN_BINS; ++bin) {
+        const uint16_t distance = scan->distance_mm[bin];
+        const bool valid = distance >= MIN_RANGE_MM && distance <= MAX_RANGE_MM;
+        *valid_bins += valid;
+        if (valid && distance <= ICP_LIMIT_MM) {
+            const float range = 0.001f * distance;
+            const LocalPoint point = {.point = {range * direction.x_m + 0.001f * AMR_LIDAR_FORWARD_MM,
+                                                range * direction.y_m - 0.001f * AMR_LIDAR_RIGHT_MM},
+                                      .bin = (uint8_t)bin};
+            if ((bin & 1U) == 0U || previous_distance == 0U) {
+                points[count++] = point;
+            } else if (distance < previous_distance) {
+                points[count - 1U] = point;
+            }
+        }
+        previous_distance = valid && distance <= ICP_LIMIT_MM ? distance : 0U;
+        next_direction(&direction);
+    }
+    return count;
+}
+
+static NavPoint rotate(NavPoint point, float cosine, float sine)
+{
+    return (NavPoint){cosine * point.x_m - sine * point.y_m,
+                      sine * point.x_m + cosine * point.y_m};
+}
+
+static unsigned angular_gap(unsigned a, unsigned b)
+{
+    const unsigned gap = a > b ? a - b : b - a;
+    return gap < AMR_SCAN_BINS / 2U ? gap : AMR_SCAN_BINS - gap;
+}
+
+/* Estimate a normal only where the adjacent returns lie on the same surface.
+ * This avoids fitting an artificial line across a doorway or wall corner. */
+static unsigned estimate_normals(LocalPoint *points, unsigned count)
+{
+    unsigned valid = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const LocalPoint *before = &points[i == 0 ? count - 1U : i - 1U];
+        const LocalPoint *after = &points[i + 1U == count ? 0U : i + 1U];
+        LocalPoint *centre = &points[i];
+        const NavPoint centre_before = difference(centre->point, before->point);
+        const NavPoint after_centre = difference(after->point, centre->point);
+        const float max_gap2 = ICP_NORMAL_GAP_M * ICP_NORMAL_GAP_M;
+        if (angular_gap(before->bin, centre->bin) > 4U ||
+            angular_gap(after->bin, centre->bin) > 4U ||
+            squared_norm(centre_before) > max_gap2 || squared_norm(after_centre) > max_gap2 ||
+            centre_before.x_m * after_centre.x_m + centre_before.y_m * after_centre.y_m <= 0.0f) {
+            continue;
+        }
+        const NavPoint line = difference(after->point, before->point);
+        const float length = sqrtf(squared_norm(line));
+        if (length >= 0.018f) {
+            centre->normal = (NavPoint){-line.y_m / length, line.x_m / length};
+            ++valid;
+        }
+    }
+    return valid;
+}
+
+static IcpSystem correspondences(const AmrMap *map, const LocalPoint *points,
+                                 unsigned count, const NavPose *candidate)
+{
+    IcpSystem system = {0};
+    const float cosine = cosf(candidate->yaw_rad);
+    const float sine = sinf(candidate->yaw_rad);
+    for (unsigned i = 0; i < count; ++i) {
+        if (points[i].normal.x_m == 0.0f && points[i].normal.y_m == 0.0f) {
+            continue;
+        }
+        const NavPoint rotated = rotate(points[i].point, cosine, sine);
+        const NavPoint normal = rotate(points[i].normal, cosine, sine);
+        const NavPoint world = {candidate->x_m + rotated.x_m, candidate->y_m + rotated.y_m};
+        float nearest_m2 = ICP_PAIR_LIMIT_M * ICP_PAIR_LIMIT_M;
+        const AmrIcpPoint *match = NULL;
+        for (unsigned j = 0; j < map->reference_count; ++j) {
+            const AmrIcpPoint *reference = &map->reference[j];
+            const float distance_m2 = squared_norm(difference(world, reference->point));
+            const float dot = normal.x_m * reference->normal.x_m + normal.y_m * reference->normal.y_m;
+            if (distance_m2 < nearest_m2 && fabsf(dot) >= ICP_NORMAL_COS) {
+                nearest_m2 = distance_m2;
+                match = reference;
+            }
+        }
+        if (match == NULL) {
+            continue;
+        }
+
+        const float nx = match->normal.x_m;
+        const float ny = match->normal.y_m;
+        const float nt = ny * rotated.x_m - nx * rotated.y_m;
+        const NavPoint offset = difference(world, match->point);
+        const float residual = nx * offset.x_m + ny * offset.y_m;
+        const float abs_residual = fabsf(residual);
+        /* Huber weights reduce the influence of missed corners and new surfaces. */
+        const float weight = abs_residual <= ICP_INLIER_M ? 1.0f : ICP_INLIER_M / abs_residual;
+        system.xx += weight * nx * nx;
+        system.xy += weight * nx * ny;
+        system.xt += weight * nx * nt;
+        system.yy += weight * ny * ny;
+        system.yt += weight * ny * nt;
+        system.tt += weight * nt * nt;
+        system.x -= weight * nx * residual;
+        system.y -= weight * ny * residual;
+        system.t -= weight * nt * residual;
+        system.squared_error += residual * residual;
+        ++system.pairs;
+    }
+    return system;
+}
+
+/* Damped LDLᵀ solve of the 3x3 system. Damping limits corrections along weakly
+ * observed directions, such as translation down a straight corridor. */
+static NavPose icp_increment(IcpSystem system)
+{
+    const float d0 = system.xx + 1.0f;
+    const float l10 = system.xy / d0;
+    const float l20 = system.xt / d0;
+    const float d1 = system.yy + 1.0f - l10 * system.xy;
+    const float projected_yt = system.yt - l20 * system.xy;
+    const float l21 = projected_yt / d1;
+    const float d2 = system.tt + 0.4f - l20 * system.xt - l21 * projected_yt;
+    const float u0 = system.x;
+    const float u1 = system.y - l10 * u0;
+    const float u2 = system.t - l20 * u0 - l21 * u1;
+    const float yaw = u2 / d2;
+    const float y = u1 / d1 - l21 * yaw;
+    return (NavPose){u0 / d0 - l10 * y - l20 * yaw, y, yaw};
+}
+
+static bool correction_in_bounds(NavPose initial, NavPose estimate)
+{
+    const NavPoint shift = {estimate.x_m - initial.x_m, estimate.y_m - initial.y_m};
+    return squared_norm(shift) <= ICP_MAX_TRANSLATION_M * ICP_MAX_TRANSLATION_M &&
+           fabsf(estimate.yaw_rad - initial.yaw_rad) <= ICP_MAX_ROTATION_RAD;
+}
+
+static bool correction_agrees_with_odometry(NavPose previous, NavPose predicted, NavPose corrected)
+{
+    const NavPoint odometry_step = {predicted.x_m - previous.x_m, predicted.y_m - previous.y_m};
+    const NavPoint matched_step = {corrected.x_m - previous.x_m, corrected.y_m - previous.y_m};
+    if (squared_norm(odometry_step) >= ICP_RELIABLE_STEP_M * ICP_RELIABLE_STEP_M) {
+        if (odometry_step.x_m * matched_step.x_m + odometry_step.y_m * matched_step.y_m < 0.0f) {
+            return false;
+        }
+    } else if (squared_norm(matched_step) > ICP_MAX_TURN_STEP_M * ICP_MAX_TURN_STEP_M) {
+        return false;
+    }
+
+    const float odometry_turn = remainderf(predicted.yaw_rad - previous.yaw_rad, TWO_PI);
+    const float matched_turn = remainderf(corrected.yaw_rad - previous.yaw_rad, TWO_PI);
+    return fabsf(odometry_turn) < ICP_RELIABLE_TURN_RAD || odometry_turn * matched_turn >= 0.0f;
+}
+
+static void refine_pose(AmrMap *map, const LocalPoint *points,
+                        unsigned count, unsigned valid_normals, NavPose *pose)
+{
+    map->icp_translation_m = 0.0f;
+    map->icp_rotation_rad = 0.0f;
+    map->icp_residual_m = 0.0f;
+    if (valid_normals < ICP_MIN_PAIRS || map->reference_count < ICP_MIN_PAIRS) {
+        return;
+    }
+    const NavPose initial = *pose;
+    NavPose estimate = initial;
+    IcpSystem system = correspondences(map, points, count, &estimate);
+    const unsigned initial_pairs = system.pairs;
+    if (initial_pairs < ICP_MIN_PAIRS || 5U * initial_pairs < 2U * valid_normals) {
+        return;
+    }
+    float mean_error = system.squared_error / (float)initial_pairs;
+    for (unsigned i = 0; i < ICP_ITERATIONS; ++i) {
+        const NavPose delta = icp_increment(system);
+        const NavPose next = {estimate.x_m + delta.x_m, estimate.y_m + delta.y_m,
+                              estimate.yaw_rad + delta.yaw_rad};
+        if (!correction_in_bounds(initial, next)) {
+            return;
+        }
+        const IcpSystem updated = correspondences(map, points, count, &next);
+        if (updated.pairs < ICP_MIN_PAIRS || 5U * updated.pairs < 4U * initial_pairs) {
+            break;
+        }
+        const float next_error = updated.squared_error / (float)updated.pairs;
+        if (next_error > mean_error) {
+            break;
+        }
+        system = updated;
+        mean_error = next_error;
+        estimate = next;
+        if (delta.x_m * delta.x_m + delta.y_m * delta.y_m < 0.000001f &&
+            fabsf(delta.yaw_rad) < 0.001f) {
+            break;
+        }
+    }
+
+    int x, y;
+    map->icp_residual_m = sqrtf(mean_error);
+    const NavPoint sensor = NavLidarOrigin(&estimate);
+    if (map->icp_residual_m > ICP_MAX_RMS_M ||
+        !correction_agrees_with_odometry(map->reference_pose, initial, estimate) ||
+        !AmrMapWorldToCell(estimate.x_m, estimate.y_m, &x, &y) ||
+        !AmrMapWorldToCell(sensor.x_m, sensor.y_m, &x, &y)) {
+        return;
+    }
+    const NavPoint shift = {estimate.x_m - initial.x_m, estimate.y_m - initial.y_m};
+    map->icp_translation_m = sqrtf(squared_norm(shift));
+    map->icp_rotation_rad = estimate.yaw_rad - initial.yaw_rad;
+    estimate.yaw_rad = remainderf(estimate.yaw_rad, TWO_PI);
+    *pose = estimate;
+    ++map->icp_accepted;
+}
+
+static void save_reference(AmrMap *map, const LocalPoint *points,
+                           unsigned count, const NavPose *pose)
+{
+    map->reference_count = 0;
+    map->reference_pose = *pose;
+    if (count < ICP_MIN_PAIRS) {
+        return;
+    }
+    const float cosine = cosf(pose->yaw_rad);
+    const float sine = sinf(pose->yaw_rad);
+    for (unsigned i = 0; i < count; ++i) {
+        if (points[i].normal.x_m != 0.0f || points[i].normal.y_m != 0.0f) {
+            const NavPoint normal = rotate(points[i].normal, cosine, sine);
+            const NavPoint rotated = rotate(points[i].point, cosine, sine);
+            map->reference[map->reference_count++] =
+                (AmrIcpPoint){{pose->x_m + rotated.x_m, pose->y_m + rotated.y_m}, normal};
+        }
+    }
+}
+
+static void mark_cell(uint8_t *mask, int x, int y)
+{
+    const unsigned index = (unsigned)(y * AMR_MAP_SIZE + x);
+    mask[index / 8U] |= (uint8_t)(1U << (index % 8U));
+}
+
+/* The robot cell is inside the grid. Once a Bresenham ray leaves the grid, all
+ * remaining samples are outside. The terminal cell is occupied only for a hit. */
+static void trace_ray(AmrMap *map, int x, int y, int end_x, int end_y, bool hit)
+{
+    const int dx = end_x >= x ? end_x - x : x - end_x;
+    const int dy = end_y >= y ? y - end_y : end_y - y;
+    const int step_x = x < end_x ? 1 : -1;
+    const int step_y = y < end_y ? 1 : -1;
+    int error = dx + dy;
+    while (inside(x, y)) {
+        const bool terminal = x == end_x && y == end_y;
+        mark_cell(terminal && hit ? map->hit_mask : map->free_mask, x, y);
+        if (terminal) {
+            break;
+        }
+        const int twice_error = 2 * error;
+        if (twice_error >= dy) {
+            error += dy;
+            x += step_x;
+        }
+        if (twice_error <= dx) {
+            error += dx;
+            y += step_y;
+        }
+    }
+}
+
+static void integrate_scan(AmrMap *map, const AmrScan *scan, float yaw, NavPoint origin, int x, int y)
+{
+    memset(map->free_mask, 0, sizeof map->free_mask);
+    memset(map->hit_mask, 0, sizeof map->hit_mask);
+    NavPoint direction = {cosf(yaw), sinf(yaw)};
+    for (unsigned i = 0; i < AMR_SCAN_BINS; ++i) {
+        const uint16_t range = scan->distance_mm[i];
+        if (range >= MIN_RANGE_MM && range <= MAX_RANGE_MM) {
+            const bool hit = range <= TRACE_LIMIT_MM;
+            const float distance = 0.001f * (hit ? range : TRACE_LIMIT_MM);
+            const int end_x = grid_coordinate(origin.x_m + distance * direction.x_m);
+            const int end_y = grid_coordinate(origin.y_m + distance * direction.y_m);
+            trace_ray(map, x, y, end_x, end_y, hit);
+        }
+        next_direction(&direction);
+    }
+    /* Count each cell only once per scan. A hit takes priority over rays that
+     * traverse the same cell at a different angle. */
+    for (unsigned block = 0; block < AMR_MAP_MASK_BYTES; ++block) {
+        const uint8_t hit_mask = map->hit_mask[block];
+        const uint8_t free_mask = map->free_mask[block];
+        if ((hit_mask | free_mask) == 0U) {
+            continue;
+        }
+        for (unsigned bit = 0; bit < 8U; ++bit) {
+            const unsigned mask = 1U << bit;
+            const unsigned index = block * 8U + bit;
+            int evidence = map->evidence[index];
+            if ((hit_mask & mask) != 0U) {
+                evidence += EVIDENCE_HIT;
+            } else if ((free_mask & mask) != 0U) {
+                evidence += EVIDENCE_FREE;
+            }
+            if (evidence > EVIDENCE_MAX) {
+                evidence = EVIDENCE_MAX;
+            } else if (evidence < EVIDENCE_MIN) {
+                evidence = EVIDENCE_MIN;
+            }
+            map->evidence[index] = (int8_t)evidence;
+        }
+    }
+}
+
+bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving)
+{
+    int x, y;
+    if (!isfinite(pose->yaw_rad) || !AmrMapWorldToCell(pose->x_m, pose->y_m, &x, &y)) {
+        return false;
+    }
+    const NavPoint predicted_sensor = NavLidarOrigin(pose);
+    if (!AmrMapWorldToCell(predicted_sensor.x_m, predicted_sensor.y_m, &x, &y)) return false;
+    LocalPoint points[AMR_ICP_POINTS];
+    unsigned valid_bins;
+    const unsigned count = select_points(scan, points, &valid_bins);
+    if (valid_bins < ICP_MIN_PAIRS) {
+        return false;
+    }
+    const unsigned valid_normals = estimate_normals(points, count);
+    if (moving) {
+        refine_pose(map, points, count, valid_normals, pose);
+    } else {
+        map->icp_translation_m = 0.0f;
+        map->icp_rotation_rad = 0.0f;
+        map->icp_residual_m = 0.0f;
+    }
+    if (!AmrMapWorldToCell(pose->x_m, pose->y_m, &x, &y)) {
+        return false;
+    }
+    const NavPoint sensor = NavLidarOrigin(pose);
+    if (!AmrMapWorldToCell(sensor.x_m, sensor.y_m, &x, &y)) return false;
+    integrate_scan(map, scan, pose->yaw_rad, sensor, x, y);
+    save_reference(map, points, count, pose);
+    ++map->scans;
+    return true;
+}

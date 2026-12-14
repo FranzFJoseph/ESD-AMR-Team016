@@ -5,7 +5,7 @@ cd /d "%~dp0"
 
 echo ============================================
 echo   Block3 Coding Day  -  实时点云 + 航向
-echo   MAC: C4:25:11:06:00:4A
+echo   BLE: HC-04BLE
 echo ============================================
 echo.
 echo  [提示] 板子已上电、雷达在转、手机蓝牙已关
@@ -14,7 +14,7 @@ echo.
 echo  正在启动，窗口弹出后请等 2 秒看数据 ...
 echo.
 
-"C:\Users\user\AppData\Local\Programs\Python\Python313\python.exe" ble_plot.py --addr C4:25:11:06:00:4A
+py -3 ble_plot.py --name HC-04BLE
 
 echo.
 echo ============================================

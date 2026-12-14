@@ -9,9 +9,10 @@ typedef struct {
     int16_t a;
     int16_t b;
     char kind;
+    int16_t heading_deg;
 } Cmd_t;
 
-/* GOTO arguments are metres in ASCII and returned as signed millimetres. */
+/* GOTO/EXIT arguments become signed mm. ORIGIN keeps cell indices and degrees. */
 bool ParseVehicleCommand(const char *text, Cmd_t *command);
 
 #endif

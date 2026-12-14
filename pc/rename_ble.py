@@ -13,7 +13,7 @@ rename_ble.py —— 给 HC-04 / JDY-08 这类 BLE 透传模块改名字（AT ov
 
 用法：
     py rename_ble.py --name Group1                 # 改成 Group1
-    py rename_ble.py --name Group1 --addr C4:25:01:17:05:AD
+    py rename_ble.py --name Group1 --addr XX:XX:XX:XX:XX:XX
     py rename_ble.py --ask                         # 只查询当前名字，不改
 
 改完记得：模块会重启广播，Windows 里要重新配对（旧名字还在就删掉）。

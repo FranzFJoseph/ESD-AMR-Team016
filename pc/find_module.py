@@ -14,7 +14,7 @@ find_module.py —— 在有多块同名 HC-04BLE 的环境里，找出「哪一
 找到之后，把打印出来的 MAC 地址记下来（建议写在贴纸上贴到板子背面），
 以后就用固定地址连接：
 
-    py ble_plot.py --addr C4:25:01:17:05:AD
+    py ble_plot.py --addr XX:XX:XX:XX:XX:XX
 """
 
 import argparse

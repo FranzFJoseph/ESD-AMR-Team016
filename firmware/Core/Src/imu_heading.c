@@ -7,15 +7,32 @@
 #define TWO_PI_F (2.0f * PI_F)
 #define DEG_TO_RAD_F (PI_F / 180.0f)
 #define CALIBRATION_SAMPLES 200u
-/* This module's resting gyro noise is well above 0.2 dps. The mean of the
-   200-sample window is still a usable bias; only reject a window that is
-   actually swinging. */
-#define CALIBRATION_MAX_VARIANCE_DPS2 4.0f
+#define CALIBRATION_MAX_VARIANCE_DPS2 0.04f
 #define MIN_SAMPLE_US 1000u
-#define MAX_SAMPLE_US 50000u
 #define MAX_STATIONARY_SAMPLE_US 30000u
 #define STOPPED_SETTLE_US 1000000u
 #define BIAS_TIME_CONSTANT_US 2000000.0f
+#define READY_SAMPLES 5u
+
+void ImuSampleObserve(ImuSampleRun *run, uint32_t now_us)
+{
+    const uint32_t gap = now_us - run->sample_us;
+    if (gap > IMU_SAMPLE_MAX_AGE_US) run->consecutive = 0u;
+    if (run->consecutive != 0u && gap < MIN_SAMPLE_US) return;
+    run->sample_us = now_us;
+    if (run->consecutive < READY_SAMPLES) ++run->consecutive;
+}
+
+void ImuSampleMiss(ImuSampleRun *run)
+{
+    /* An isolated miss may be bridged once ready. Recovery itself must be continuous. */
+    if (run->consecutive < READY_SAMPLES) run->consecutive = 0u;
+}
+
+bool ImuSampleReady(const ImuSampleRun *run, uint32_t now_us)
+{
+    return run->consecutive == READY_SAMPLES && now_us - run->sample_us <= IMU_SAMPLE_MAX_AGE_US;
+}
 
 static float wrap_yaw(float yaw_rad)
 {
@@ -38,7 +55,7 @@ void ImuHeadingUpdate(ImuHeading *heading, float rate_dps, float accel_norm2,
 {
     if (heading == NULL) return;
     const bool valid_sample = isfinite(rate_dps) && isfinite(accel_norm2) &&
-                              elapsed_us >= MIN_SAMPLE_US && elapsed_us <= MAX_SAMPLE_US;
+                              elapsed_us >= MIN_SAMPLE_US && elapsed_us <= IMU_SAMPLE_MAX_AGE_US;
     const bool at_rest = valid_sample && elapsed_us <= MAX_STATIONARY_SAMPLE_US &&
                          stationary_allowed && wheels_still &&
                          accel_norm2 >= 0.81f && accel_norm2 <= 1.21f;

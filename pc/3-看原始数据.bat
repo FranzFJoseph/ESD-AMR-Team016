@@ -12,7 +12,7 @@ echo  若是 80 78 3c 之类 -> 波特率不对
 echo  若是 00 00 00 一片 -> 模块 RXD 没接到东西
 echo.
 
-"C:\Users\user\AppData\Local\Programs\Python\Python313\python.exe" ble_app.py --name HC
+py -3 ble_app.py --name HC
 
 echo.
 echo ============================================

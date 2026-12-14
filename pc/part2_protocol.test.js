@@ -5,7 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
-const { lineReceiver, parse, targetCommand } = require("./part2_protocol.js");
+const { exitCommand, lineReceiver, mazeExitCommand, originCommand,
+        parse, targetCommand } = require("./part2_protocol.js");
 
 function dashboard() {
   const elements = new Map();
@@ -55,6 +56,210 @@ test("GOTO formats assessment targets and fits a single default BLE payload", ()
   assert.throws(() => targetCommand("0\nSTOP", "0"));
   assert.throws(() => targetCommand("Infinity", "0"));
   assert.throws(() => targetCommand("", "0"));
+});
+
+test("mission framing retains timing, maze geometry, and path revision", () => {
+  assert.equal(exitCommand("-2.8", "1.4"), "EXIT -2.8 1.4\r\n");
+  assert.equal(exitCommand("0", "0"), "EXIT 0 0\r\n");
+  assert.throws(() => exitCommand("3.501", "0"));
+  assert.deepEqual(parse("M 2 0 1 2 -700 1400 30889 0 321 180 25 -1200 8"), {
+    kind: "M", state: 2, reason: 0, roundTrip: 1, route: 2, exitX: -.7, exitY: 1.4,
+    exitMs: 30889, returnMs: 0, scans: 321, matches: 180, shiftMm: 25, turnMdeg: -1200, residualMm: 8,
+  });
+  assert.deepEqual(parse("V 7 12"), { kind: "V", run: 7, revision: 12 });
+  assert.deepEqual(parse("G 3 -140 70 1 021"), { kind: "G", size: 3, originMm: -140, cellMm: 70, row: 1, cells: "021" });
+  assert.equal(parse("M 7 0 1 2 -700 1400 30889 0 321 180 25 -1200 8").state, 7);
+  assert.deepEqual(parse("M 8 8 1 0 0 0 30889 0 321 180 25 -1200 8 -350 211"), {
+    kind: "M", state: 8, reason: 8, roundTrip: 1, route: 0, exitX: 0, exitY: 0,
+    exitMs: 30889, returnMs: 0, scans: 321, matches: 180, shiftMm: 25, turnMdeg: -1200, residualMm: 8,
+    homeX: -.35, homeY: .211,
+  });
+  for (const line of ["G 3 -140 70 3 021", "G 3 -140 70 1 032", "G 3 -140 70 1 02",
+    "V 0 -1", "M 9 0 1 2 -700 1400 30889 0 321 180 25 -1200 8",
+    "M 8 8 1 0 0 0 30889 0 321 180 25 -1200 8 350"]) {
+    assert.equal(parse(line), null);
+  }
+});
+
+test("teacher grid commands use cell centres and origin ACK validates indices and headings", () => {
+  assert.equal(originCommand("0", "1", "90"), "ORIGIN 0 1 90\r\n");
+  assert.equal(originCommand("4", "4", "270"), "ORIGIN 4 4 270\r\n");
+  assert.equal(mazeExitCommand("2", "3"), "EXIT 1.4 2.1\r\n");
+  assert.equal(mazeExitCommand("0", "0"), "EXIT 0 0\r\n");
+  assert.equal(mazeExitCommand("4", "4"), "EXIT 2.8 2.8\r\n");
+  assert.throws(() => originCommand("0", "1", "45"));
+  assert.throws(() => originCommand("0\nSTOP", "1", "90"));
+  assert.throws(() => mazeExitCommand("-1", "4"));
+  assert.throws(() => mazeExitCommand("5", "0"));
+  assert.throws(() => mazeExitCommand("1.4", "2"));
+  assert.deepEqual(parse("J 0 -1 -1 -1"), { kind: "J", revision: 0 });
+  assert.deepEqual(parse("J 1 0 1 90"), { kind: "J", revision: 1, xCell: 0, yCell: 1, heading: 90 });
+  for (const line of ["J 0 0 1 90", "J 2 -1 1 90", "J 2 4 5 90", "J 2 4 1 45", "J 4294967296 0 1 90"]) {
+    assert.equal(parse(line), null);
+  }
+});
+
+test("origin edits apply only after board ACK and reset previous map data once per revision", async () => {
+  const { run, text, setTime } = dashboard();
+  const writes = await run(`(async () => {
+    const writes = [];
+    btWrite = { properties: { writeWithoutResponse: true }, async writeValueWithoutResponse(bytes) {
+      writes.push(String.fromCharCode(...bytes));
+    } };
+    st.connected = true;
+    feedLine('J 0 -1 -1 -1');
+    feedLine('P 350 600 900');
+    feedLine('M 0 0 1 0 1400 2100 0 0 3 2 0 0 0');
+    feedLine('G 3 -140 70 1 021');
+    document.getElementById('btnKnownTrial').click();
+    await document.getElementById('btnOrigin').onclick();
+    return writes;
+  })()`);
+  assert.deepEqual(Array.from(writes), ["ORIGIN 0 1 90\r\n"]);
+  assert.equal(run("st.pose.x"), .35);
+  assert.equal(run("st.ogm.rows.size"), 1);
+  assert.equal(run("document.getElementById('btnStart').disabled"), true);
+  assert.match(text("dOrigin"), /等待固件确认起点/);
+  run("st.pts.push({ x: 0, y: 0 }); st.grid.set('0,0', 5); st.bins[0] = 1000; feedLine('J 1 0 1 90');");
+  assert.match(text("dOrigin"), /板端起点 \(0, 1\) 格 \(0.000, 0.700\) m.*等待新地图扫描/);
+  assert.equal(run("st.ogm"), null);
+  assert.equal(run("st.poseSample"), null);
+  assert.equal(run("st.trail.length + st.pts.length + st.grid.size + st.bins[0]"), 0);
+  assert.equal(run("st.pose.y"), .7);
+  run("feedLine('P 0 700 900'); feedLine('G 3 -140 70 1 021'); feedLine('J 1 0 1 90');");
+  assert.equal(run("st.ogm.rows.size"), 1);
+  run("feedLine('M 0 0 1 0 1400 2100 0 0 1 0 0 0 0 0 700');");
+  assert.equal(run("document.getElementById('btnStart').disabled"), true);
+  run("feedLine('M 0 0 1 0 1400 2100 0 0 2 0 0 0 0 0 700');");
+  assert.equal(run("document.getElementById('btnStart').disabled"), false);
+  assert.match(text("dMission"), /出口 \(1.400, 2.100\) m · 格 \(2, 3\).*起点 \(0.000, 0.700\) m · 格 \(0, 1\)/);
+  assert.doesNotMatch(text("dOrigin"), /等待新地图扫描/);
+
+  await run(`document.getElementById('startXCell').value = '3';
+    document.getElementById('originHeading').value = '270'; document.getElementById('btnOrigin').onclick()`);
+  setTime(3101);
+  run("expireOriginRequest();");
+  assert.match(text("dOrigin"), /未收到新起点确认/);
+  assert.equal(run("document.getElementById('btnStart').disabled"), true);
+  run("feedLine('J 2 3 1 270');");
+  assert.equal(run("st.pose.x"), 2.1);
+  assert.equal(run("st.pose.th"), 270);
+  assert.equal(run("st.ogm"), null);
+  run("feedLine('J 0 -1 -1 -1');");
+  assert.match(text("dOrigin"), /放在起点格中心/);
+  assert.equal(run("st.pose.x"), 0);
+});
+
+test("drive diagnostics distinguish IMU calibration, link loss, and directional blind stop", () => {
+  assert.deepEqual(parse("I 1 12 3 7 1"), { kind: "I", state: 1, ageMs: 12, errors: 3, mutexMisses: 7, recoveries: 1 });
+  assert.equal(parse("I 1 -2 3 7 1"), null);
+  const { run, text } = dashboard();
+  run("feedLine('A 1 1 0 0 0 0 0 0'); feedLine('I 1 12 3 7 1');");
+  assert.match(text("dDriveFault"), /静止标定/);
+  assert.match(text("dDriveReadings"), /总线等待超时 7/);
+  run("feedLine('I 0 59 4 7 1');");
+  assert.match(text("dDriveFault"), /等待 IMU 连续采样/);
+  run("feedLine('A 1 1 10 1 0 0 0 0');");
+  assert.match(text("dDriveFault"), /行驶方向缺少雷达回波/);
+});
+
+test("legacy path fault displays timeout only for the matching timed-out mission", () => {
+  const { run, text, setTime } = dashboard();
+  run("feedLine('N 1 4 1400 2100 0 0'); feedLine('A 1 1 1 1 0 0 0 0');");
+  assert.match(text("dDriveFault"), /目标坐标或路径无效/);
+  run("feedLine('M 6 5 1 0 1400 2100 0 0 1742 573 0 0 0 2800 0');");
+  assert.match(text("dDriveFault"), /任务超时/);
+  assert.match(text("dMission"), /任务超时/);
+
+  run("feedLine('N 2 4 1400 2100 0 0'); feedLine('A 2 1 1 1 0 0 0 0');");
+  assert.match(text("dDriveFault"), /目标坐标或路径无效/);
+  run("feedLine('M 6 5 1 0 1400 2100 0 0 1800 573 0 0 0'); feedLine('A 2 1 3 1 0 0 0 0');");
+  assert.match(text("dDriveFault"), /故障 3.*导航超时/);
+  setTime(3200);
+  run("feedLine('N 2 4 1400 2100 0 0'); feedLine('A 2 1 1 1 0 0 0 0');");
+  assert.match(text("dDriveFault"), /目标坐标或路径无效/);
+});
+
+test("mission dashboard draws mapped rows and replaces obsolete waypoints", () => {
+  const { run, text, setTime } = dashboard();
+  run("feedLine('M 2 0 1 2 -700 1400 30889 0 321 180 25 -1200 8'); feedLine('G 3 -140 70 1 021');");
+  assert.match(text("dMission"), /到达出口.*往返.*-0.700, 1.400.*30.89 s/);
+  assert.match(text("dMapping"), /321 圈.*180 次.*-1.20°.*1\/3 行/);
+  const cells = run("st.map.zoom = 100; const cells = []; drawOccupancy({fillRect(...args) { cells.push(args); }}, 200, 200, st.ogm); cells;");
+  assert.deepEqual(Array.from(cells, cell => Array.from(cell, Math.round)), [[93, 100, 7, 7], [100, 100, 7, 7]]);
+  run("feedLine('N 7 1 0 1400 0 5'); feedLine('V 7 12'); feedLine('W 7 4 0 1000'); feedLine('V 7 12');");
+  assert.equal(run("st.waypoints.size"), 1);
+  run("feedLine('V 8 13'); feedLine('V 7 13'); feedLine('W 7 0 1000 1000');");
+  assert.equal(run("st.waypoints.size"), 1);
+  assert.equal(run("st.waypoints.has(4)"), false);
+  assert.equal(run("st.waypoints.get(0).x"), 1);
+  setTime(3200);
+  run("updateMission();");
+  assert.match(text("dMission"), /遥测已过期/);
+  run("feedLine('M 0 0 1 0 -700 1400 0 0 2 0 0 0 0');");
+  assert.equal(run("st.ogm"), null);
+
+  // Arrival telemetry can report idle even when the last travelled segment was in reverse.
+  run(`feedLine('N 8 1 0 0 1 2'); feedLine('W 8 0 0 400'); feedLine('W 8 1 0 0');
+    feedLine('O 1 0 950 0 10000 -1 2 11072'); feedLine('N 8 2 0 0 2 2');
+    feedLine('O 1 0 950 0 10000 -1 0 11072'); feedLine('P 0 10 900');`);
+  assert.match(text("dNav"), /航向差 0.0°/);
+  run(`feedLine('N 9 1 0 400 1 2'); feedLine('W 9 0 0 0'); feedLine('W 9 1 0 400');
+    feedLine('O 1 0 950 0'); feedLine('N 9 2 0 400 2 2'); feedLine('P 0 390 900');`);
+  assert.match(text("dNav"), /航向差 0.0°/);
+});
+
+test("mission near stop waits for replanning without presenting a terminal pose", () => {
+  const { run, text } = dashboard();
+  run(`feedLine('N 2 7 -350 211 0 0'); feedLine('A 2 1 8 1 35 31 0 0');
+    feedLine('P 0 366 1072'); feedLine('O 1 1 394 398 12154 12902 0 11072');`);
+  assert.match(text("dNav"), /估计终点/);
+  assert.match(text("dDriveFault"), /不会自动继续/);
+  run("feedLine('M 8 8 1 0 0 0 3310 0 687 41 0 0 0 -350 211');");
+  assert.match(text("dMission"), /正在重新规划路线.*出口 \(0.000, 0.000\).*起点 \(-0.350, 0.211\)/);
+  assert.match(text("dNav"), /近处障碍停车.*重新规划/);
+  assert.doesNotMatch(text("dNav"), /估计终点/);
+  assert.match(text("dDriveFault"), /398 mm.*等待新雷达扫描/);
+  run("feedLine('N 2 7 -350 211 0 0'); feedLine('P 0 367 1072');");
+  assert.equal(run("st.terminalPose"), null);
+  run("feedLine('A 2 1 10 1 35 31 0 0');");
+  assert.match(text("dDriveFault"), /行驶方向缺少雷达回波.*等待新雷达扫描/);
+  run("feedLine('M 6 9 1 0 0 0 3310 0 710 42 0 0 0 -350 211');");
+  assert.match(text("dMission"), /任务失败.*未找到能避开近障的可通行路线/);
+  assert.match(text("dDriveFault"), /不会自动继续/);
+});
+
+test("mission controls transmit the configured command and honor confirmations", async () => {
+  const { run } = dashboard();
+  const result = await run(`(async () => {
+    const writes = [];
+    const prompts = [];
+    let confirmed = false;
+    window.confirm = prompt => { prompts.push(prompt); return confirmed; };
+    btWrite = { properties: { writeWithoutResponse: true }, async writeValueWithoutResponse(bytes) {
+      writes.push(String.fromCharCode(...bytes));
+    } };
+    st.connected = true;
+    feedLine('M 0 0 1 0 0 0 0 0 3 2 0 0 0 -350 211');
+    const startDisabled = document.getElementById('btnStart').disabled;
+    document.getElementById('exitXCell').value = '2';
+    document.getElementById('exitYCell').value = '3';
+    document.getElementById('btnExit').click(); await Promise.resolve();
+    document.getElementById('btnStart').click(); await Promise.resolve();
+    confirmed = true;
+    document.getElementById('btnStart').click(); await Promise.resolve();
+    document.getElementById('btnHome').click(); await Promise.resolve();
+    document.getElementById('btnMode').click(); await Promise.resolve();
+    document.getElementById('btnStop').click(); await Promise.resolve();
+    feedLine('M 8 8 1 0 0 0 3310 0 687 41 0 0 0 -350 211');
+    const recovering = ['btnStart', 'btnGoto', 'btnStop'].map(id => document.getElementById(id).disabled);
+    return { writes, prompts, startDisabled, recovering };
+  })()`);
+  assert.deepEqual(Array.from(result.writes), ["EXIT 1.4 2.1\r\n", "START\r\n", "HOME\r\n", "MODE\r\n", "STOP\r\n"]);
+  assert.match(result.prompts[0], /当前.*任务起点/);
+  assert.match(result.prompts[2], /返回任务起点 \(-0.350, 0.211\)/);
+  assert.equal(result.startDisabled, false);
+  assert.deepEqual(Array.from(result.recovering), [true, true, false]);
 });
 
 test("navigation target, waypoint and diagnostics lines retain exact signed units", () => {
@@ -186,11 +391,57 @@ test("world map projects native clockwise bearings through measured front and CC
   checkPoint(34, 0, 1);
   checkPoint(52, 1, 0);
   checkPoint(16, -1, 0);
+  checkPoint(70, 0, -1);
 
   run("feedLine('O 1 0 1000 0');");
   const legacy = run("st.pts=[];st.bins.fill(0);st.bins[0]=1000;onSweepDone();st.pts[0]");
   assert(Math.abs(legacy.x + Math.sin(2.5 * Math.PI / 180)) < 1e-9);
   assert(Math.abs(legacy.y - Math.cos(2.5 * Math.PI / 180)) < 1e-9);
+});
+
+test("forward telemetry moves up the map and reverse is shown as negative speed", () => {
+  const { run, setTime } = dashboard();
+  run("st.map.zoom = 100; feedLine('P 0 0 900');");
+  setTime(200);
+  run("feedLine('P 0 12 900');");
+  assert.equal(run("worldToScreen(st.pose, 200, 200).y"), 98.8);
+  assert.equal(run("st.pose.v"), 120);
+  setTime(300);
+  run("feedLine('P 0 7 900');");
+  assert.equal(run("st.pose.v"), -50);
+  setTime(400);
+  run("feedLine('P 0 7 960');");
+  assert.equal(run("st.pose.w"), 60);
+});
+
+test("uses the board footprint, offset lidar origin and projected stop echo", () => {
+  const packet = "H 66 130 99 189 24 0 330 350 200";
+  assert.equal(parse(packet).clearanceMm, 189);
+  assert.equal(parse("H 66 130 -99 189 24 0 330 350 200"), null);
+  const { run, text } = dashboard();
+  run(`feedLine('${packet}'); feedLine('N 2 1 0 400 0 1'); feedLine('P 16 198 1037');
+       feedLine('O 1 1 392 398 13203 12973 1 11072');`);
+  assert.match(text("dFootprint"), /198 × 196 mm.*189 mm/);
+  assert.equal(run("st.stopPoint.pose.y"), 0.198);
+  assert.equal(run("st.stopPoint.distanceMm"), 398);
+  assert(Math.abs(run("lidarPosition(0, 0, Math.PI / 2, st.footprint).y") - 0.024) < 1e-9);
+  const shapes = run(`const rectangles = []; const circles = [];
+    const ctx = {setLineDash(){}, beginPath(){}, fill(){}, stroke(){}, fillRect(){},
+      moveTo(){}, lineTo(){}, strokeRect(...p){rectangles.push(p);}, arc(x,y,r){circles.push(r);}};
+    drawFootprint(ctx, st.footprint, 1000);
+    drawStopGuard(ctx, st.footprint, 1000, st.stopPoint); [rectangles, circles]`);
+  assert.deepEqual(Array.from(shapes[0], r => Array.from(r)), [[-130,-99,196,198],[24,-200,350,400]]);
+  assert.deepEqual(Array.from(shapes[1]), [189,2.5,330]);
+  run(`feedLine('N 2 7 0 400 0 1'); feedLine('M 8 8 1 0 0 400 0 0 300 33 0 0 0');
+       feedLine('P 16 202 1037'); feedLine('O 1 1 392 398 13203 12973 0 11072');`);
+  assert.equal(run("st.stopPoint.pose.y"), 0.198);
+  run("feedLine('N 2 1 0 400 0 1'); feedLine('O 1 0 594 0 13009 -1 2 11072');");
+  assert.equal(run("st.stopPoint.pose.y"), 0.198);
+  run(`feedLine('N 2 7 0 400 0 1'); feedLine('P 16 258 1037');
+       feedLine('O 1 1 392 398 13203 12973 0 11072');`);
+  assert.equal(run("st.stopPoint.pose.y"), 0.258);
+  run("feedLine('N 3 0 0 0 0 0');");
+  assert.equal(run("st.stopPoint"), null);
 });
 
 test("front alignment changes clear projected points and grid while preserving navigation", () => {

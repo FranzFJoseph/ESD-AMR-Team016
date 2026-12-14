@@ -17,9 +17,14 @@ const Part2Protocol = (() => {
   const lidarStops = {
     8: { title: "近处障碍停车", hint: "清除车身周围的障碍物，确认路线安全后重新发送行驶指令。" },
     9: { title: "LiDAR 数据过期停车", hint: "检查雷达供电、接线和点云，数据恢复后重新发送行驶指令。" },
+    10: { title: "行驶方向缺少雷达回波", hint: "检查扫描平面、遮挡和该方向的点云。" },
   };
   const integer = /^-?\d+$/;
   const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+  const mazeSize = 5;
+  const mazeCellMm = 700;
+  const originHeadings = [0, 90, 180, 270];
+  const validMazeCell = (x, y) => [x, y].every(value => Number.isInteger(value) && value >= 0 && value < mazeSize);
 
   function integers(tokens, expected) {
     if (tokens.length !== expected || tokens.some(t => !integer.test(t))) return null;
@@ -43,6 +48,55 @@ const Part2Protocol = (() => {
       if (run < 0 || index < 0 || index >= 255) return null;
       return { kind, run, index, x: x / 1000, y: y / 1000 };
     }
+    if (kind === "V") {
+      const n = integers(tokens, 2);
+      if (!n || n.some(value => value < 0)) return null;
+      const [run, revision] = n;
+      return { kind, run, revision };
+    }
+    if (kind === "J") {
+      const n = integers(tokens, 4);
+      if (!n) return null;
+      const [revision, xCell, yCell, heading] = n;
+      if (revision === 0 && xCell === -1 && yCell === -1 && heading === -1) {
+        return { kind, revision };
+      }
+      if (revision <= 0 || revision > 0xffffffff || !validMazeCell(xCell, yCell) ||
+          !originHeadings.includes(heading)) return null;
+      return { kind, revision, xCell, yCell, heading };
+    }
+    if (kind === "M") {
+      const n = integers(tokens, tokens.length === 15 ? 15 : 13);
+      if (!n) return null;
+      const [state, reason, roundTrip, route, x, y, exitMs, returnMs,
+             scans, matches, shiftMm, turnMdeg, residualMm, homeX, homeY] = n;
+      if (state < 0 || state > 8 || reason < 0 || reason > 9 ||
+          ![0, 1].includes(roundTrip) || route < 0 || route > 2 ||
+          [exitMs, returnMs, scans, matches, shiftMm, residualMm].some(value => value < 0)) return null;
+      const result = { kind, state, reason, roundTrip, route, exitX: x / 1000, exitY: y / 1000,
+                       exitMs, returnMs, scans, matches, shiftMm, turnMdeg, residualMm };
+      return homeX === undefined ? result : { ...result, homeX: homeX / 1000, homeY: homeY / 1000 };
+    }
+    if (kind === "G") {
+      const n = integers(tokens.slice(0, 4), 4);
+      if (!n || tokens.length !== 5) return null;
+      const [size, originMm, cellMm, row] = n;
+      const cells = tokens[4];
+      if (size < 1 || size > 256 || cellMm < 1 || cellMm > 1000 ||
+          row < 0 || row >= size || cells.length !== size || !/^[012]+$/.test(cells)) return null;
+      return { kind, size, originMm, cellMm, row, cells };
+    }
+    if (kind === "H") {
+      const n = integers(tokens, 9);
+      if (!n) return null;
+      const [frontMm, rearMm, halfWidthMm, clearanceMm, lidarForwardMm, lidarRightMm,
+             nearMm, corridorLengthMm, corridorHalfWidthMm] = n;
+      const dimensions = [frontMm, rearMm, halfWidthMm, clearanceMm, nearMm, corridorLengthMm, corridorHalfWidthMm];
+      if (dimensions.some(mm => mm <= 0 || mm > 3000) ||
+          Math.abs(lidarForwardMm) > 3000 || Math.abs(lidarRightMm) > 3000) return null;
+      return { kind, frontMm, rearMm, halfWidthMm, clearanceMm, lidarForwardMm, lidarRightMm,
+               nearMm, corridorLengthMm, corridorHalfWidthMm };
+    }
     if (kind === "T") {
       const [task, ...args] = tokens;
       const n = integers(args, 3);
@@ -54,6 +108,13 @@ const Part2Protocol = (() => {
       const n = integers(tokens, diagnosticFields.length);
       if (!n || n.some(value => value < 0)) return null;
       return { kind, values: n };
+    }
+    if (kind === "I") {
+      const n = integers(tokens, 5);
+      if (!n) return null;
+      const [state, ageMs, errors, mutexMisses, recoveries] = n;
+      if (state < 0 || state > 2 || ageMs < -1 || [errors, mutexMisses, recoveries].some(value => value < 0)) return null;
+      return { kind, state, ageMs, errors, mutexMisses, recoveries };
     }
     if (kind === "A") {
       const n = integers(tokens, 8);
@@ -91,13 +152,38 @@ const Part2Protocol = (() => {
     return (rawQ6 - frontQ6 + lidarFullTurnQ6) % lidarFullTurnQ6;
   }
 
-  function targetCommand(xText, yText) {
+  function coordinateCommand(kind, limit, xText, yText) {
     const coordinates = [xText.trim(), yText.trim()];
     if (!coordinates.every(value => decimal.test(value))) throw new Error("请输入两个十进制坐标，单位为米。");
     const numbers = coordinates.map(Number);
-    if (!numbers.every(value => Math.abs(value) <= 3)) throw new Error("坐标超出 ±3 m。");
+    if (!numbers.every(value => Math.abs(value) <= limit)) throw new Error(`坐标超出 ±${limit} m。`);
     const [x, y] = numbers.map(value => Number(value.toFixed(3)));
-    return `GOTO ${x} ${y}\r\n`;
+    return `${kind} ${x} ${y}\r\n`;
+  }
+
+  const targetCommand = (x, y) => coordinateCommand("GOTO", 3, x, y);
+  const exitCommand = (x, y) => coordinateCommand("EXIT", 3.5, x, y);
+
+  function mazeCoordinates(xText, yText) {
+    const coordinate = integers([xText.trim(), yText.trim()], 2);
+    if (!coordinate || !validMazeCell(...coordinate)) throw new Error("格坐标须为 0 到 4 的整数。");
+    return coordinate;
+  }
+
+  function originCommand(xText, yText, headingText) {
+    const [x, y] = mazeCoordinates(xText, yText);
+    const heading = integers([headingText.trim()], 1)?.[0];
+    if (!originHeadings.includes(heading)) throw new Error("请选择小车当前的车头朝向。");
+    return `ORIGIN ${x} ${y} ${heading}\r\n`;
+  }
+
+  function mazePosition(xCell, yCell) {
+    return { x: xCell * mazeCellMm / 1000, y: yCell * mazeCellMm / 1000 };
+  }
+
+  function mazeExitCommand(xText, yText) {
+    const { x, y } = mazePosition(...mazeCoordinates(xText, yText));
+    return exitCommand(String(x), String(y));
   }
 
   function lineReceiver(receive) {
@@ -121,7 +207,8 @@ const Part2Protocol = (() => {
   }
 
   return { timingTasks, diagnosticFields, driveFields, obstacleFields, controlFields,
-           lidarStopState, lidarStops, lidarMotions, relativeBearingQ6, parse, targetCommand, lineReceiver };
+           lidarStopState, lidarStops, lidarMotions, relativeBearingQ6, parse, targetCommand, exitCommand, lineReceiver,
+           mazeSize, mazeCellMm, validMazeCell, mazeCoordinates, mazePosition, originCommand, mazeExitCommand };
 })();
 
 if (typeof module === "object") module.exports = Part2Protocol;

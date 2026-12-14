@@ -11,7 +11,7 @@ echo  原理：逐个连上去看 2 秒，谁在发 AA 55 就是你
 echo  前提：板子正在跑、雷达在转、手机蓝牙已关
 echo.
 
-"C:\Users\user\AppData\Local\Programs\Python\Python313\python.exe" find_module.py
+py -3 find_module.py
 
 echo.
 echo ============================================

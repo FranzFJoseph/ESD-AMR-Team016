@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Block 4.5 · 雷达点云与轨迹</title>
+<title>EBU6470U AMR 蓝牙监视器</title>
 <style>
   :root{
     --bg:#0e1116; --panel:#161b23; --line:#2a3240;
@@ -26,10 +26,15 @@
         border-radius:6px;padding:5px 8px;font-size:12px;width:6.5em}
   .nav-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 14px}
   .nav-controls label{white-space:nowrap}
+  .maze-controls{background:var(--panel);border-bottom:1px solid var(--line)}
+  .maze-controls input{width:3.8em}
+  #dOrigin{color:var(--dim);font-variant-numeric:tabular-nums}
   #btnStop{color:#ffaaa6}
   .nav-times{margin:0 10px 10px;max-height:none}
   .nav-times summary{cursor:pointer;padding:3px 0}
   #dNav{font-variant-numeric:tabular-nums}
+  .mission-status{margin:0 14px 10px;font-variant-numeric:tabular-nums}
+  .mission-status div + div{color:var(--dim)}
   #dCmd,#dDiagnostics{color:var(--dim);font-variant-numeric:tabular-nums}
   .drive-status{margin:0 14px 10px;padding:8px 10px;background:var(--panel);
                 border-left:3px solid var(--line);font-variant-numeric:tabular-nums}
@@ -41,8 +46,8 @@
   #dObstacleReadings{font-size:12px;margin-top:3px}
   #dObstacleReadings.warn{color:var(--warn)}
   #dControlReadings{font-size:12px;margin-top:3px}
-  @media(max-width:680px){main{grid-template-columns:1fr}}
   main{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:10px}
+  @media(max-width:680px){main{grid-template-columns:1fr}}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;
         padding:8px;display:flex;flex-direction:column;min-height:0}
   .card h2{font-size:12px;margin:0 0 6px;color:var(--dim);font-weight:600;
@@ -74,7 +79,7 @@
 <body>
 
 <header>
-  <h1>Block 4.5 · 雷达点云与轨迹</h1>
+  <h1>EBU6470U AMR 蓝牙监视器</h1>
   <button id="btnConnect">连接蓝牙</button>
   <button id="btnSim">模拟模式</button>
   <select id="selFilter">
@@ -86,21 +91,46 @@
   <button id="btnRec">记录 CSV</button>
   <select id="selTtl" title="世界地图保留最近多少秒的扫面">
     <option value="1500">地图只留当前圈</option>
-    <option value="4000">地图保留 4 秒</option>
+    <option value="4000" selected>地图保留 4 秒</option>
     <option value="8000">地图保留 8 秒</option>
     <option value="20000">地图保留 20 秒</option>
-    <option value="0" selected>地图永久累积</option>
+    <option value="0">地图永久累积</option>
   </select>
   <span id="status" class="pill">未连接</span>
 </header>
 
+<section class="nav-controls maze-controls" aria-label="迷宫坐标设置">
+  <label>起点 X（格） <input id="startXCell" type="number" min="0" max="4" step="1" value="0"></label>
+  <label>Y（格） <input id="startYCell" type="number" min="0" max="4" step="1" value="1"></label>
+  <label>当前车头 <select id="originHeading">
+    <option value="90">+Y（图上方）</option>
+    <option value="0">+X（图右方）</option>
+    <option value="270">−Y（图下方）</option>
+    <option value="180">−X（图左方）</option>
+  </select></label>
+  <button id="btnOrigin" type="button" disabled>设置起点</button>
+  <label>出口 X（格） <input id="exitXCell" type="number" min="0" max="4" step="1" value="2"></label>
+  <label>Y（格） <input id="exitYCell" type="number" min="0" max="4" step="1" value="3"></label>
+  <button id="btnExit" type="button" disabled>设置出口</button>
+  <button id="btnKnownTrial" type="button">填入已知组</button>
+  <span id="dOrigin" role="status">等待起点配置遥测</span>
+</section>
+
 <section class="nav-controls" aria-label="自主导航控制">
-  <label>X（m） <input id="goalX" type="number" min="-3" max="3" step="0.001" value="0.00"></label>
-  <label>Y（m） <input id="goalY" type="number" min="-3" max="3" step="0.001" value="1.40"></label>
-  <button id="btnGoto" type="button" disabled>发送 GOTO</button>
+  <button id="btnStart" type="button" disabled>启动任务</button>
+  <button id="btnHome" type="button" disabled>返回任务起点</button>
+  <button id="btnMode" type="button" disabled>切换往返模式</button>
   <button id="btnStop" type="button" disabled>STOP</button>
+  <label>手动目标 X（m） <input id="goalX" type="number" min="-3" max="3" step="0.001" value="0.00"></label>
+  <label>Y（m） <input id="goalY" type="number" min="-3" max="3" step="0.001" value="1.40"></label>
+  <button id="btnGoto" type="button" disabled>手动 GOTO</button>
   <span id="dNav" aria-live="polite">等待导航遥测</span>
   <span id="dCmd" role="status"></span>
+</section>
+
+<section class="mission-status" aria-label="任务状态">
+  <div id="dMission" role="status">等待 AMR 任务遥测</div>
+  <div id="dMapping">等待占据栅格和 ICP 诊断</div>
 </section>
 
 <section id="driveStatus" class="drive-status" aria-label="固件版本与驱动诊断">
@@ -125,7 +155,8 @@
     <canvas id="cvPolar"></canvas>
   </section>
   <section class="card">
-    <h2>世界地图（里程计坐标系）</h2>
+    <h2>板端占据栅格与轨迹</h2>
+    <div id="dFootprint" class="hint">等待板端车身尺寸</div>
     <canvas id="cvMap"></canvas>
   </section>
 </main>
@@ -155,9 +186,9 @@
   <span>帧 <b id="vScan">0</b></span>
 </footer>
 <div class="hint">
-  鼠标滚轮缩放 · 拖动旋转/平移 · 单击世界图只填入坐标，点击「发送 GOTO」后才发指令。<br>
-  固件每 2 圈发 6 包 <code>S &lt;角度&gt; &lt;d0..d11&gt;</code>（5° 一桶，mm），每秒 1 行
-  <code>RT ... oX= oY= oT=</code> 提供位姿。
+  迷宫格坐标从左下格中心 (0,0) 起算，向右为 +X，向上为 +Y，每格 0.7 m。<br>
+  滚轮缩放，拖动旋转或平移。点击地图可填写手动 GOTO 的米坐标。<br>
+  浅灰为占据，深蓝为已知空闲，绿色为实时点云，橙色为固件规划路径。
 </div>
 
 <script src="part2_protocol.js"></script>
@@ -168,6 +199,7 @@
 const BINS = 72;              // 5° 一桶
 const BIN_DEG = 5;
 const MAX_MM = 12000;
+const MAP_ZOOM_DEFAULT = 45;
 
 const st = {
   connected: false,
@@ -182,23 +214,36 @@ const st = {
   sweep: 0,
   scanFrames: 0,
   pts: [],                    // {x,y,t}
-  ttl: 0,                     // 世界地图保留时长(ms)，0=永久
+  ttl: 4000,                  // 世界地图保留时长(ms)，0=永久
   trail: [],                  // {x,y}
   pose: { x: 0, y: 0, th: 0, v: 0, w: 0, eL: 0, eR: 0 },
   draftGoal: null,
   nav: null,
   navAt: 0,
+  revision: null,
+  mission: null,
+  missionAt: 0,
+  mazeOrigin: null,
+  originPending: null,
+  originError: "",
+  ogm: null,
+  footprint: null,
+  stopPoint: null,
+  stopEchoLatched: false,
   waypoints: new Map(),
+  lastTravelMotion: 0,
   terminal: null,
   terminalPose: null,
   driveStatus: null,
   driveAt: 0,
+  imuDiagnostics: null,
+  imuAt: 0,
   obstacleStatus: null,
   obstacleAt: 0,
   controlStatus: null,
   controlAt: 0,
   polar: { zoom: 1, rot: 0 },
-  map:   { zoom: 22, panX: 0, panY: 0 },   // px per meter
+  map:   { zoom: MAP_ZOOM_DEFAULT, panX: 0, panY: 0 },   // px per meter
   rec: false, recRows: [],
   lastPoseTime: 0,
   poseSample: null,
@@ -237,7 +282,7 @@ function drawPolar() {
   ctx.fillRect(0, 0, w, h);
 
   const R = Math.min(w, h) / 2 - 26;
-  const m2px = (R / 2) * st.polar.zoom;      // 视野默认 2 m
+  const m2px = (R / 8) * st.polar.zoom;      // 视野默认 8 m
 
   ctx.save();
   ctx.translate(cx, cy);
@@ -324,7 +369,7 @@ function drawPolar() {
   // 刻度文字
   ctx.fillStyle = "#7b8798";
   ctx.font = "11px Consolas, monospace";
-  ctx.fillText((2 / st.polar.zoom).toFixed(1) + " m", 8, h - 8);
+  ctx.fillText((8 / st.polar.zoom).toFixed(1) + " m", 8, h - 8);
 }
 
 /* --------------------------------------------------------------- 世界地图 */
@@ -336,16 +381,126 @@ function worldToScreen(p, w, h) {
   };
 }
 
+function drawMazeGrid(ctx, w, h) {
+  const count = Part2Protocol.mazeSize;
+  const size = Part2Protocol.mazeCellMm / 1000;
+  const low = -size / 2;
+  const high = low + count * size;
+  const topLeft = worldToScreen({ x: low, y: high }, w, h);
+  const bottomRight = worldToScreen({ x: high, y: low }, w, h);
+  const step = size * st.map.zoom;
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(121,150,180,0.45)";
+  ctx.strokeRect(topLeft.x, topLeft.y, count * step, count * step);
+  ctx.strokeStyle = "rgba(121,150,180,0.28)";
+  ctx.beginPath();
+  for (let i = 1; i < count; ++i) {
+    const x = topLeft.x + i * step;
+    const y = topLeft.y + i * step;
+    ctx.moveTo(x, topLeft.y); ctx.lineTo(x, bottomRight.y);
+    ctx.moveTo(topLeft.x, y); ctx.lineTo(bottomRight.x, y);
+  }
+  ctx.stroke();
+  if (step < 18) return;
+  ctx.fillStyle = "#a0adbc";
+  ctx.font = "11px Consolas, monospace";
+  ctx.textAlign = "center";
+  for (let i = 0; i < count; ++i) {
+    ctx.fillText(i, topLeft.x + (i + 0.5) * step, bottomRight.y + 14);
+    ctx.fillText(i, topLeft.x - 10, bottomRight.y - (i + 0.5) * step + 4);
+  }
+  ctx.fillText("+X", bottomRight.x + 14, bottomRight.y + 14);
+  ctx.fillText("+Y", topLeft.x - 12, topLeft.y - 7);
+  ctx.textAlign = "left";
+}
+
+function drawOccupancy(ctx, w, h, map) {
+  const cell = map.cellMm / 1000;
+  const origin = map.originMm / 1000;
+  const pixels = cell * st.map.zoom;
+  for (const [row, cells] of map.rows) {
+    const edge = worldToScreen({x: origin, y: origin + (row + 1) * cell}, w, h);
+    if (edge.y + pixels < 0 || edge.y > h) continue;
+    for (let start = 0; start < cells.length;) {
+      const value = cells[start];
+      let end = start + 1;
+      while (end < cells.length && cells[end] === value) ++end;
+      const x = edge.x + start * pixels;
+      const span = (end - start) * pixels;
+      if (value !== "0" && x + span >= 0 && x <= w) {
+        ctx.fillStyle = value === "2" ? "#718197" : "#163246";
+        ctx.fillRect(x, edge.y, span, pixels);
+      }
+      start = end;
+    }
+  }
+}
+
+function lidarPosition(x, y, headingRad, footprint) {
+  const f = (footprint?.lidarForwardMm ?? 0) / 1000;
+  const r = (footprint?.lidarRightMm ?? 0) / 1000;
+  const c = Math.cos(headingRad), s = Math.sin(headingRad);
+  return { x: x + f * c + r * s, y: y + f * s - r * c };
+}
+
+function drawFootprint(ctx, footprint, scale) {
+  const mm = scale / 1000;
+  const front = footprint.frontMm * mm;
+  const rear = footprint.rearMm * mm;
+  const halfWidth = footprint.halfWidthMm * mm;
+  const lidarX = footprint.lidarForwardMm * mm;
+  const lidarY = footprint.lidarRightMm * mm;
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = "#ffb454";
+  ctx.beginPath();
+  ctx.arc(0, 0, footprint.clearanceMm * mm, 0, 2 * Math.PI);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = "rgba(76,194,255,0.23)";
+  ctx.strokeStyle = "#4cc2ff";
+  ctx.fillRect(-rear, -halfWidth, rear + front, 2 * halfWidth);
+  ctx.strokeRect(-rear, -halfWidth, rear + front, 2 * halfWidth);
+  ctx.beginPath();
+  ctx.moveTo(0, 0); ctx.lineTo(front, 0);
+  ctx.stroke();
+  ctx.fillStyle = "#4cc2ff";
+  ctx.beginPath(); ctx.arc(lidarX, lidarY, 2.5, 0, 2 * Math.PI); ctx.fill();
+}
+
+function drawStopGuard(ctx, footprint, scale, stopPoint) {
+  const mm = scale / 1000;
+  const lidarX = footprint.lidarForwardMm * mm;
+  const lidarY = footprint.lidarRightMm * mm;
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = "#de6b63";
+  ctx.beginPath();
+  ctx.arc(lidarX, lidarY, footprint.nearMm * mm, 0, 2 * Math.PI);
+  ctx.stroke();
+  if (stopPoint.distanceMm > footprint.nearMm) {
+    const depth = footprint.corridorLengthMm * mm;
+    const half = footprint.corridorHalfWidthMm * mm;
+    const back = Math.cos(stopPoint.relativeRad) < 0;
+    ctx.strokeRect(lidarX - (back ? depth : 0), lidarY - half, depth, 2 * half);
+  }
+  ctx.setLineDash([]);
+}
+
 function drawMap() {
   const cv = document.getElementById("cvMap");
   const { ctx, w, h } = setupCanvas(cv);
 
   ctx.fillStyle = "#0a0d12";
   ctx.fillRect(0, 0, w, h);
+  if (st.ogm) drawOccupancy(ctx, w, h, st.ogm);
 
   const s = st.map.zoom;
-  const origin = worldToScreen({ x: 0, y: 0 }, w, h);
-  grid(ctx, w, h, origin.x, origin.y, s, "#1b2330");       // 1 m 网格
+  if (st.mazeOrigin?.revision > 0) drawMazeGrid(ctx, w, h);
+  else {
+    const origin = worldToScreen({ x: 0, y: 0 }, w, h);
+    grid(ctx, w, h, origin.x, origin.y, s, "#1b2330");       // 1 m 网格
+  }
 
   // 轨迹
   if (st.trail.length > 1) {
@@ -367,15 +522,33 @@ function drawMap() {
     ctx.fillRect(q.x, q.y, 2.2, 2.2);
   }
 
-  // 5 cm 占据栅格叠层（PATCHED_DASH）
-  const cell = 0.04 * s;
-  ctx.fillStyle = "rgba(120,150,190,0.30)";
-  for (const [k, c] of st.grid) {
-    if (c < 3) continue;
-    const q = worldToScreen({ x: parseFloat(k.split(",")[0]) * 0.04,
-                              y: parseFloat(k.split(",")[1]) * 0.04 }, w, h);
-    if (q.x < -cell || q.y < -cell || q.x > w + cell || q.y > h + cell) continue;
-    ctx.fillRect(q.x - cell / 2, q.y - cell / 2, cell, cell);
+  // 保留旧固件只发送原始点云时的离线叠层。
+  if (!st.ogm) {
+    const cell = 0.04 * s;
+    ctx.fillStyle = "rgba(120,150,190,0.30)";
+    for (const [key, count] of st.grid) {
+      if (count < 3) continue;
+      const [x, y] = key.split(",").map(Number);
+      const q = worldToScreen({ x: x * 0.04, y: y * 0.04 }, w, h);
+      if (q.x < -cell || q.y < -cell || q.x > w + cell || q.y > h + cell) continue;
+      ctx.fillRect(q.x - cell / 2, q.y - cell / 2, cell, cell);
+    }
+  }
+
+  const origin = st.mazeOrigin;
+  const homePoint = st.mission?.homeX !== undefined ? { x: st.mission.homeX, y: st.mission.homeY } :
+                    origin?.revision > 0 ? Part2Protocol.mazePosition(origin.xCell, origin.yCell) : null;
+  if (homePoint) {
+    const home = worldToScreen(homePoint, w, h);
+    ctx.strokeStyle = "#c5a4ff";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(home.x, home.y - 5); ctx.lineTo(home.x + 5, home.y);
+    ctx.lineTo(home.x, home.y + 5); ctx.lineTo(home.x - 5, home.y);
+    ctx.closePath(); ctx.stroke();
+    ctx.fillStyle = "#c5a4ff";
+    ctx.font = "11px sans-serif";
+    ctx.fillText("任务起点", home.x + 8, home.y + 14);
   }
 
   // 固件路径点按序号连接，收到缺失点前保留间断。
@@ -418,20 +591,48 @@ function drawMap() {
   ctx.save();
   ctx.translate(rob.x, rob.y);
   ctx.rotate(-st.pose.th * Math.PI / 180);
-  ctx.fillStyle = "#4cc2ff";
-  ctx.beginPath();
-  ctx.moveTo(10, 0); ctx.lineTo(-6, 6); ctx.lineTo(-6, -6);
-  ctx.closePath();
-  ctx.fill();
+  if (st.footprint) {
+    drawFootprint(ctx, st.footprint, s);
+  } else {
+    ctx.fillStyle = "#4cc2ff";
+    ctx.beginPath();
+    ctx.moveTo(10, 0); ctx.lineTo(-6, 6); ctx.lineTo(-6, -6);
+    ctx.closePath();
+    ctx.fill();
+  }
   ctx.restore();
+
+  if (st.stopPoint) {
+    const { pose, relativeRad, distanceMm } = st.stopPoint;
+    const yaw = pose.th * Math.PI / 180;
+    if (st.footprint) {
+      const axle = worldToScreen(pose, w, h);
+      ctx.save();
+      ctx.translate(axle.x, axle.y);
+      ctx.rotate(-yaw);
+      drawStopGuard(ctx, st.footprint, s, st.stopPoint);
+      ctx.restore();
+    }
+    const sensor = lidarPosition(pose.x, pose.y, yaw, st.footprint);
+    const angle = yaw + relativeRad;
+    const point = worldToScreen({ x: sensor.x + distanceMm / 1000 * Math.cos(angle),
+                                  y: sensor.y + distanceMm / 1000 * Math.sin(angle) }, w, h);
+    ctx.strokeStyle = "#ff766e";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(point.x, point.y, 5, 0, 2 * Math.PI); ctx.stroke();
+    ctx.fillStyle = "#ff766e";
+    ctx.font = "11px sans-serif";
+    ctx.fillText("停车回波", point.x + 8, point.y - 5);
+  }
 
   // 比例尺
   ctx.fillStyle = "#7b8798";
   ctx.font = "11px Consolas, monospace";
-  ctx.fillText("1 m", w - 46, h - 10);
+  const scaleX = Math.max(6, w - s - 18);
+  ctx.fillText("1 m", scaleX, h - 10);
   ctx.strokeStyle = "#7b8798";
   ctx.beginPath();
-  ctx.moveTo(w - 46, h - 20); ctx.lineTo(w - 46 + s, h - 20);
+  ctx.moveTo(scaleX, h - 20); ctx.lineTo(scaleX + s, h - 20);
   ctx.stroke();
 }
 
@@ -489,11 +690,7 @@ const parse = {
       if (idx >= 0 && idx < BINS) st.bins[idx] = d;
     }
     st.scanFrames++;
-    // 最后一包到齐后再投影。第 0 包到达时会先覆盖 0° 扇区，不能在那里收圈。
-    if (a0 + (t.length - 2) * BIN_DEG >= 360) {
-      pushEvt("SCAN", st.scanFrames, a0);
-      onSweepDone();
-    }
+    if (k === 0) { pushEvt("SCAN", st.scanFrames, a0); onSweepDone(); }          // 收到第 0 包视为一圈收齐
   },
 
   // "RT ax=.. az=.. gz=.. eL=.. eR=.. oX=.. oY=.. oT=.. o1=.. o2=.. v=.. w=.."
@@ -551,13 +748,15 @@ function onSweepDone() {
     const px = P0.x + (P1.x - P0.x) * f;
     const py = P0.y + (P1.y - P0.y) * f;
     const c = Math.cos(th), s = Math.sin(th);
-    const bodyDeg = frontQ6 >= 0 ? -(aDeg - frontQ6 / 64) : aDeg;
+    const origin = lidarPosition(px, py, th, st.footprint);
+    const clockwiseQ6 = Part2Protocol.relativeBearingQ6(aDeg * 64, frontQ6);
+    const bodyDeg = clockwiseQ6 === null ? aDeg : -clockwiseQ6 / 64;
     const a = bodyDeg * Math.PI / 180;
     const xb = d / 1000 * Math.cos(a);
     const yb = d / 1000 * Math.sin(a);
     st.pts.push({
-      x: px + xb * c - yb * s,
-      y: py + xb * s + yb * c,
+      x: origin.x + xb * c - yb * s,
+      y: origin.y + xb * s + yb * c,
       t: tnow,
     });
   }
@@ -584,12 +783,22 @@ function onSweepDone() {
 }
 
 const NAV_NAMES = ["空闲", "跟踪中", "已到达", "已停止", "故障", "等待 IMU", "台架预览", "LiDAR 保护停车"];
+const MISSION_FAILED = 6;
+const MISSION_RECOVERING = 8;
+const MISSION_TIMEOUT = 5;
+const MISSION_NAMES = ["待命", "前往出口", "到达出口", "返回任务起点", "任务完成", "已停止", "任务失败",
+                       "地图导航至目标", "正在重新规划路线"];
+const MISSION_REASONS = ["", "请设置出口", "等待 IMU、LiDAR 和地图就绪", "小车不在已设置的任务起点附近", "地图中无可通行路线",
+                         "任务超时", "控制或传感器故障", "还未记录任务起点",
+                         "等待新雷达扫描并尝试可通行路线", "未找到能避开近障的可通行路线"];
+const ROUTE_NAMES = ["等待规划", "探索前沿", "目标路线"];
 const TASK_NAMES = ["IMU", "LiDAR", "蓝牙 RX", "路径生成", "位姿估计", "路径跟踪", "电机", "OLED", "蓝牙 TX"];
 const DIAGNOSTIC_NAMES = ["LiDAR 丢队列", "命令丢队列", "路径丢队列", "IMU 信号量满",
                           "IMU 错误", "I2C 最大等待 µs", "串口丢字节"];
 const DRIVE_FAULTS = [
   "", "目标坐标或路径无效", "控制周期或位姿异常", "导航超时", "IMU 数据中断",
   "左轮未检测到编码器变化", "右轮未检测到编码器变化", "两侧均未检测到编码器变化",
+  "近处障碍停车", "LiDAR 数据过期停车", "行驶方向缺少雷达回波", "地图更新过期停车",
 ];
 const CSV_BASE_FIELDS = ["x_m", "y_m", "heading_deg", "run", "state", "goal_x_m", "goal_y_m",
                          "index", "total", "task_or_command", "count", "period_us", "max_us"];
@@ -622,8 +831,11 @@ function samplePose(timestamp = performance.now()) {
   if (lastPose) {
     const dt = (timestamp - lastPose.timestamp) / 1000;
     if (dt >= 0.02 && dt <= 2) {
-      st.pose.v = Math.round(Math.hypot(x - lastPose.x, y - lastPose.y) * 1000 / dt);
-      st.pose.w = Math.round(((th - lastPose.th + 540) % 360 - 180) / dt);
+      const turn = (th - lastPose.th + 540) % 360 - 180;
+      const midHeading = (lastPose.th + turn / 2) * Math.PI / 180;
+      const travel = (x - lastPose.x) * Math.cos(midHeading) + (y - lastPose.y) * Math.sin(midHeading);
+      st.pose.v = Math.round(travel * 1000 / dt);
+      st.pose.w = Math.round(turn / dt);
       st.gyro = st.pose.w;
     }
   }
@@ -643,13 +855,45 @@ function samplePose(timestamp = performance.now()) {
   updateHud();
 }
 
-function resetNavigation() {
+function clearWorldFrame() {
   st.nav = null;
   st.waypoints.clear();
+  st.revision = null;
+  st.mission = null;
+  st.missionAt = 0;
+  st.ogm = null;
+  st.stopPoint = null;
+  st.stopEchoLatched = false;
+  st.lastTravelMotion = 0;
   st.trail = [];
+  st.pts = [];
+  st.grid.clear();
+  st.bins.fill(0);
+  st.draftGoal = null;
+  st.prevPose = st.poseSample = null;
+  st.lastPoseTime = st.lastThT = st.gyro = 0;
+  st.lastTh = null;
   st.terminal = st.terminalPose = null;
+}
+
+function resetMapView() {
+  const centre = st.mazeOrigin?.revision > 0 ?
+    (Part2Protocol.mazeSize - 1) * Part2Protocol.mazeCellMm / 2000 : 0;
+  st.map.zoom = MAP_ZOOM_DEFAULT;
+  st.map.panX = -centre * st.map.zoom;
+  st.map.panY = centre * st.map.zoom;
+}
+
+function resetNavigation() {
+  clearWorldFrame();
+  st.mazeOrigin = st.originPending = null;
+  st.originError = "";
+  st.footprint = null;
+  document.getElementById("dFootprint").textContent = "等待板端车身尺寸";
   st.driveStatus = null;
   st.driveAt = 0;
+  st.imuDiagnostics = null;
+  st.imuAt = 0;
   st.obstacleStatus = null;
   st.obstacleAt = 0;
   st.controlStatus = null;
@@ -657,13 +901,109 @@ function resetNavigation() {
   for (const values of timingRows.values()) {
     for (const value of values) value.textContent = "—";
   }
-  st.poseSample = null;
-  st.lastPoseTime = 0;
   document.getElementById("dDiagnostics").textContent = "等待固件诊断数据";
   updateNavigation();
+  updateMission();
+  updateOriginStatus();
   updateDriveStatus();
   updateObstacleStatus();
   updateControlStatus();
+}
+
+function formatPosition(x, y) {
+  return `(${x.toFixed(3)}, ${y.toFixed(3)}) m`;
+}
+
+function formatMazePosition(x, y) {
+  const scale = Part2Protocol.mazeCellMm / 1000;
+  const indices = [Math.round(x / scale), Math.round(y / scale)];
+  const exactCell = Part2Protocol.validMazeCell(...indices) &&
+    Math.abs(x - indices[0] * scale) < 0.0005 && Math.abs(y - indices[1] * scale) < 0.0005;
+  return formatPosition(x, y) + (exactCell ? ` · 格 (${indices.join(", ")})` : "");
+}
+
+const HEADING_AXIS = { 0: "+X", 90: "+Y", 180: "−X", 270: "−Y" };
+const ORIGIN_TIMEOUT_MS = 3000;
+
+function updateOriginStatus() {
+  const { mazeOrigin: origin, originPending: pending, originError, mission } = st;
+  let status;
+  if (pending) status = `等待固件确认起点 (${pending.xCell}, ${pending.yCell}) 格…`;
+  else if (originError) status = originError;
+  else if (!origin) status = mission && !st.sim ? "未收到起点配置遥测，请确认使用新版固件" : "等待起点配置遥测";
+  else if (origin.revision === 0) status = "请将小车放在起点格中心，选择实际车头朝向后设置起点";
+  else {
+    const { x, y } = Part2Protocol.mazePosition(origin.xCell, origin.yCell);
+    status = `板端起点 (${origin.xCell}, ${origin.yCell}) 格 ${formatPosition(x, y)}，设置时车头 ${HEADING_AXIS[origin.heading]}`;
+    if (!mission || mission.scans < 2) status += " · 等待新地图扫描";
+  }
+  document.getElementById("dOrigin").textContent = status;
+}
+
+function expireOriginRequest(now = performance.now()) {
+  if (!st.originPending || now - st.originPending.sentAt < ORIGIN_TIMEOUT_MS) return;
+  st.originPending = null;
+  st.originError = "未收到新起点确认。请先停车，检查蓝牙连接后重试。";
+  updateOriginStatus();
+  setCommandAvailability();
+}
+
+function acceptOrigin(message) {
+  const previous = st.mazeOrigin;
+  if (previous?.revision === message.revision && previous.xCell === message.xCell &&
+      previous.yCell === message.yCell && previous.heading === message.heading) return;
+  st.mazeOrigin = message;
+  st.originError = "";
+  if (st.originPending && message.xCell === st.originPending.xCell &&
+      message.yCell === st.originPending.yCell && message.heading === st.originPending.heading) st.originPending = null;
+  clearWorldFrame();
+  st.obstacleStatus = null;
+  st.obstacleAt = 0;
+  const point = message.revision ? Part2Protocol.mazePosition(message.xCell, message.yCell) : { x: 0, y: 0 };
+  Object.assign(st.pose, point, { th: message.heading ?? 90, v: 0, w: 0 });
+  if (message.revision) {
+    document.getElementById("startXCell").value = String(message.xCell);
+    document.getElementById("startYCell").value = String(message.yCell);
+    document.getElementById("originHeading").value = String(message.heading);
+    recordRow("origin", [point.x, point.y, message.heading]);
+  }
+  if (!previous || !previous.revision || !message.revision) resetMapView();
+  updateOriginStatus();
+  updateMission();
+  updateObstacleStatus();
+  updateHud();
+  setCommandAvailability();
+}
+
+function obstacleRecoveryActive(now) {
+  return st.mission?.state === MISSION_RECOVERING && now - st.missionAt <= 3000;
+}
+
+function updateMission(now = performance.now()) {
+  const status = document.getElementById("dMission");
+  const mapping = document.getElementById("dMapping");
+  const mission = st.mission;
+  if (!mission) {
+    status.textContent = "等待 AMR 任务遥测";
+    mapping.textContent = "等待占据栅格和 ICP 诊断";
+    return;
+  }
+
+  const time = ms => ms ? (ms / 1000).toFixed(2) + " s" : "—";
+  const format = st.mazeOrigin ? formatMazePosition : formatPosition;
+  const exit = mission.reason === 1 ? "未设置" : format(mission.exitX, mission.exitY);
+  const home = mission.homeX === undefined ? "" : " · 起点 " + format(mission.homeX, mission.homeY);
+  let summary = MISSION_NAMES[mission.state] + " · " + (mission.roundTrip ? "往返" : "单程") +
+    " · 出口 " + exit + home + " · " + ROUTE_NAMES[mission.route] +
+    " · 去程 " + time(mission.exitMs) + " / 返回 " + time(mission.returnMs);
+  if (mission.reason) summary += " · " + MISSION_REASONS[mission.reason];
+  if (now - st.missionAt > 3000) summary += " · 遥测已过期";
+  if (status.textContent !== summary) status.textContent = summary;
+
+  const rows = st.ogm ? ` · 栅格已有 ${st.ogm.rows.size}/${st.ogm.size} 行` : "";
+  const details = `LiDAR 建图 ${mission.scans} 圈 · ICP 接受 ${mission.matches} 次 · 平移 ${mission.shiftMm} mm` +
+    ` · 转角 ${(mission.turnMdeg / 1000).toFixed(2)}° · 残差 ${mission.residualMm} mm` + rows;
+  if (mapping.textContent !== details) mapping.textContent = details;
 }
 
 function updateNavigation(now = performance.now()) {
@@ -677,16 +1017,19 @@ function updateNavigation(now = performance.now()) {
   const drive = st.driveStatus;
   const cause = protectionStop && drive?.run === run && now - st.driveAt <= 3000
     ? Part2Protocol.lidarStops[drive.fault] : null;
-  const title = '第 ' + run + ' 次　' + (cause?.title ?? NAV_NAMES[state]);
+  const recovering = state === Part2Protocol.lidarStopState && obstacleRecoveryActive(now);
+  const recoveryTitle = cause ? cause.title + " · 重新规划" : "重新规划路线";
+  const title = '第 ' + run + ' 次　' + (recovering ? recoveryTitle : cause?.title ?? NAV_NAMES[state]);
   let summary = !run ? title : title + '　目标 (' + x.toFixed(3) + ', ' + y.toFixed(3) + ') m　进度 ' + index + '/' + total;
-  if (st.terminalPose) {
+  if (st.terminalPose && !recovering) {
     const pose = st.terminalPose;
     summary += '　估计终点 (' + pose.x.toFixed(3) + ', ' + pose.y.toFixed(3) + ') m / ' + pose.th.toFixed(1) + '°';
     if (state === 2) summary += '　位置差 ' + Math.hypot(pose.x - x, pose.y - y).toFixed(3) + ' m';
     const end = st.waypoints.get(total - 1);
     const previous = st.waypoints.get(total - 2);
     if (state === 2 && end && previous && (end.x !== previous.x || end.y !== previous.y)) {
-      const expected = Math.atan2(end.y - previous.y, end.x - previous.x) * 180 / Math.PI;
+      const travel = Math.atan2(end.y - previous.y, end.x - previous.x) * 180 / Math.PI;
+      const expected = travel + (st.lastTravelMotion === 2 ? 180 : 0);
       const error = ((pose.th - expected + 540) % 360) - 180;
       summary += '　航向差 ' + error.toFixed(1) + '°';
     }
@@ -723,6 +1066,12 @@ function updateDriveStatus(now = performance.now()) {
     return;
   }
   const fresh = now - st.driveAt <= 3000;
+  const imu = now - st.imuAt <= 3000 ? st.imuDiagnostics : null;
+  const recovering = fresh && [8, 10].includes(status.fault) &&
+                     status.run === st.nav?.run && obstacleRecoveryActive(now);
+  const missionTimeout = status.fault === 1 && st.nav?.state === 4 && status.run === st.nav.run &&
+                         status.run === st.mission?.run && st.mission.state === MISSION_FAILED &&
+                         st.mission.reason === MISSION_TIMEOUT && now - st.missionAt <= 3000;
   mode.textContent = (st.sim ? "模拟 · " : "") + (status.drive ? "DRIVE · 实车版" : "BENCH · 台架版");
   if (!fresh) {
     fault.textContent = "驱动遥测已过期";
@@ -732,16 +1081,21 @@ function updateDriveStatus(now = performance.now()) {
     const hit = status.fault === 8 && obstacle?.run === status.run ? obstacle : null;
     const distance = hit?.stopMm
       ? "（触发距离 " + hit.stopMm + " mm" + formatLidarBearing(hit.stopQ6, hit.frontQ6) + "）" : "";
-    if (stop) fault.textContent = stop.title + distance + "。 " + stop.hint + " 本次导航不会自动继续。";
+    if (recovering) fault.textContent = stop.title + distance + "。等待新雷达扫描，找到可通行路线后继续。";
+    else if (stop) fault.textContent = stop.title + distance + "。 " + stop.hint + " 本次导航不会自动继续。";
+    else if (missionTimeout) fault.textContent = MISSION_REASONS[MISSION_TIMEOUT];
     else fault.textContent = "故障 " + status.fault + "： " + (DRIVE_FAULTS[status.fault] || "未知故障");
   } else {
-    fault.textContent = status.imuReady ? "IMU 已就绪" : "等待 IMU 就绪";
+    fault.textContent = status.imuReady ? "IMU 已就绪" :
+      imu?.state === 1 ? "IMU 静止标定中" : "等待 IMU 连续采样";
   }
   const lockNote = status.drive ? "" : "　台架版锁定电机输出，即使电机已接电也不会转动。";
+  const imuNote = imu ? "　IMU 样本 " + (imu.ageMs < 0 ? "—" : imu.ageMs + " ms") +
+    " · 读失败 " + imu.errors + " · 总线等待超时 " + imu.mutexMisses + " · 恢复 " + imu.recoveries : "";
   readings.textContent = "运行 " + status.run + "　编码器原始计数 L/R " + status.leftTicks + " / " +
-    status.rightTicks + "　驱动指令 PWM L/R (‰) " + status.leftPwm + " / " + status.rightPwm + lockNote;
-  const tone = fresh && status.fault ? " drive-fault" :
-    !fresh || !status.drive || !status.imuReady ? " drive-warn" : " drive-ok";
+    status.rightTicks + "　驱动指令 PWM L/R (‰) " + status.leftPwm + " / " + status.rightPwm + lockNote + imuNote;
+  const tone = fresh && status.fault && !recovering ? " drive-fault" :
+    !fresh || !status.drive || !status.imuReady || recovering ? " drive-warn" : " drive-ok";
   panel.className = "drive-status" + tone;
 }
 
@@ -784,12 +1138,13 @@ function updateObstacleStatus(now = performance.now()) {
   const blocked = !sample.fresh ? "近障状态不可用" : sample.blocked ? "保护区内有近障" : "未触发近障保护";
   const nearest = sample.nearestMm
     ? sample.nearestMm + " mm" + formatLidarBearing(sample.nearestQ6, sample.frontQ6) : "无有效回波";
-  const distance = sample.fresh ? "最近外部回波" : "最后外部回波";
+  const distance = sample.fresh ? "最近回波" : "最后回波";
   const motion = sample.motion === undefined ? "" : " · 运动方向 " + Part2Protocol.lidarMotions[sample.motion];
   let guard = "";
   if (sample.frontQ6 !== undefined) {
-    if (sample.frontQ6 < 0) guard = " · 车头未标定，400 mm 全向保护";
+    if (sample.frontQ6 < 0) guard = " · 车头未标定";
     else if (sample.motion === 1 || sample.motion === 2) guard = " · 行驶方向保护";
+    else if (sample.motion === 0) guard = " · 静止时检查前进保护区";
     else guard = " · 近身保护";
   }
   element.textContent = health + " · " + blocked + " · " + distance + " " + nearest + motion + guard;
@@ -798,16 +1153,32 @@ function updateObstacleStatus(now = performance.now()) {
 
 function acceptPart2(message) {
   const now = performance.now();
-  if (message.kind === "N") {
+  if (message.kind === "J") {
+    acceptOrigin(message);
+  } else if (message.kind === "N") {
     const previous = st.nav;
     if (!previous || message.run !== previous.run) {
       st.waypoints.clear();
+      st.revision = null;
       st.trail = [];
       st.terminal = null;
       st.terminalPose = null;
+      st.stopPoint = null;
+      st.stopEchoLatched = false;
+      st.lastTravelMotion = 0;
+    }
+    if ([1, 5, 6].includes(message.state) && previous?.state !== message.state) {
+      st.terminal = null;
+      st.terminalPose = null;
+    }
+    if (message.state === 1) {
+      if (previous?.state !== 1) st.stopEchoLatched = false;
+      if (previous?.state !== 1 || previous.index !== message.index) st.lastTravelMotion = 0;
     }
     if (message.run && [1, 6].includes(message.state)) st.draftGoal = null;
-    if (message.run && [2, 3, 4, Part2Protocol.lidarStopState].includes(message.state) && !st.terminal) st.terminal = message;
+    const recoverableStop = message.state === Part2Protocol.lidarStopState && obstacleRecoveryActive(now);
+    if (message.run && [2, 3, 4, Part2Protocol.lidarStopState].includes(message.state) &&
+        !st.terminal && !recoverableStop) st.terminal = message;
     if (!previous || message.run !== previous.run || message.state !== previous.state || message.index !== previous.index) {
       recordRow("nav", ["", "", "", message.run, message.state, message.x, message.y,
         message.index, message.total]);
@@ -817,6 +1188,44 @@ function acceptPart2(message) {
     updateNavigation(now);
     updateControlStatus(now);
     if (st.driveStatus) updateDriveStatus(now);
+    if (previous?.state !== message.state) setCommandAvailability();
+  } else if (message.kind === "V" && st.nav?.run === message.run) {
+    if (st.revision !== message.revision) {
+      st.waypoints.clear();
+      st.revision = message.revision;
+    }
+  } else if (message.kind === "M") {
+    if (st.mission && message.scans < st.mission.scans) st.ogm = null;
+    // The firmware emits the run-bearing N frame before M and A from the same snapshot.
+    st.mission = { ...message, run: now - st.navAt <= 3000 ? st.nav?.run : undefined };
+    st.missionAt = now;
+    if (message.state === MISSION_RECOVERING && st.terminal?.state === Part2Protocol.lidarStopState) {
+      st.terminal = st.terminalPose = null;
+    }
+    updateMission(now);
+    updateOriginStatus();
+    updateNavigation(now);
+    if (st.driveStatus) updateDriveStatus(now);
+    setCommandAvailability();
+  } else if (message.kind === "G") {
+    const { size, originMm, cellMm, row, cells } = message;
+    const map = st.ogm;
+    if (!map || size !== map.size || originMm !== map.originMm || cellMm !== map.cellMm) {
+      st.ogm = { size, originMm, cellMm, rows: new Map() };
+    }
+    st.ogm.rows.set(row, cells);
+    updateMission(now);
+  } else if (message.kind === "H") {
+    const old = st.footprint;
+    if (!old || old.lidarForwardMm !== message.lidarForwardMm || old.lidarRightMm !== message.lidarRightMm) {
+      st.pts = [];
+      st.grid.clear();
+      st.prevPose = null;
+    }
+    st.footprint = message;
+    document.getElementById("dFootprint").textContent =
+      `青色车身 ${2 * message.halfWidthMm} × ${message.frontMm + message.rearMm} mm · ` +
+      `黄色规划净空半径 ${message.clearanceMm} mm · 红色停车回波及雷达保护范围`;
   } else if (message.kind === "W" && st.nav && st.nav.run === message.run && message.index < st.nav.total) {
     if (!st.waypoints.has(message.index)) {
       recordRow("waypoint", [message.x, message.y, "", message.run, "", "", "", message.index]);
@@ -833,6 +1242,10 @@ function acceptPart2(message) {
     document.getElementById("dDiagnostics").textContent = DIAGNOSTIC_NAMES.map((name, i) =>
       name + " " + message.values[i]).join(" · ");
     recordRow("diagnostics", [...Array(CSV_BASE_FIELDS.length).fill(""), ...message.values]);
+  } else if (message.kind === "I") {
+    st.imuDiagnostics = message;
+    st.imuAt = now;
+    updateDriveStatus(now);
   } else if (message.kind === "A") {
     st.driveStatus = message;
     st.driveAt = now;
@@ -845,7 +1258,8 @@ function acceptPart2(message) {
     updateControlStatus(now);
   } else if (message.kind === "O") {
     const run = st.nav?.run;
-    const previousFront = st.obstacleStatus?.frontQ6;
+    const previous = st.obstacleStatus;
+    const previousFront = previous?.frontQ6;
     const front = message.frontQ6;
     if ((previousFront >= 0 || front >= 0) && previousFront !== front) {
       st.pts = [];
@@ -853,6 +1267,19 @@ function acceptPart2(message) {
       st.prevPose = null;
     }
     st.obstacleStatus = { ...message, run };
+    if (run && [1, 2].includes(st.nav.state) && [1, 2].includes(message.motion)) {
+      st.lastTravelMotion = message.motion;
+      if (st.nav.state === 2) updateNavigation(now);
+    }
+    const stopBearing = Part2Protocol.relativeBearingQ6(message.stopQ6, front);
+    const sameHit = previous && previous.run === run && previous.stopMm === message.stopMm &&
+                    previous.stopQ6 === message.stopQ6 && previousFront === front;
+    if (!message.stopMm) st.stopEchoLatched = false;
+    else if (stopBearing !== null && (!st.stopEchoLatched || !sameHit)) {
+      st.stopPoint = { pose: { x: st.pose.x, y: st.pose.y, th: st.pose.th },
+                       relativeRad: -stopBearing * Math.PI / (64 * 180), distanceMm: message.stopMm };
+      st.stopEchoLatched = true;
+    }
     st.obstacleAt = now;
     const values = Array(CSV_OBSTACLE_OFFSET).fill("");
     values[3] = run ?? "";
@@ -880,13 +1307,23 @@ let connecting = false, sending = false;
 
 function setCommandAvailability() {
   const available = st.connected && btWrite && !sending && !st.sim;
-  document.getElementById("btnGoto").disabled = !available;
+  const amr = available && st.mission && performance.now() - st.missionAt <= 3000;
+  const missionActive = [1, 2, 3, 7, MISSION_RECOVERING].includes(st.mission?.state);
+  const active = missionActive || [1, 5].includes(st.nav?.state);
+  const originNotReady = st.mazeOrigin && (!st.mazeOrigin.revision || st.mission?.scans < 2 || st.originError);
+  document.getElementById("btnGoto").disabled = !available || missionActive || !!st.originPending;
+  document.getElementById("btnOrigin").disabled = !amr || active || !st.mazeOrigin || !!st.originPending;
+  document.getElementById("btnExit").disabled = !amr || active || !!st.originPending;
+  document.getElementById("btnMode").disabled = !amr || active;
+  document.getElementById("btnStart").disabled = !amr || active || st.mission.reason === 1 ||
+                                                 !!originNotReady || !!st.originPending;
+  document.getElementById("btnHome").disabled = !amr || !!st.originPending;
   document.getElementById("btnStop").disabled = !available;
   document.getElementById("btnConnect").disabled = connecting;
 }
 
 async function sendCommand(line) {
-  if (!st.connected || !btWrite || sending || st.sim) return;
+  if (!st.connected || !btWrite || sending || st.sim) return false;
   const status = document.getElementById("dCmd");
   const bytes = new TextEncoder().encode(line);
   sending = true;
@@ -896,8 +1333,10 @@ async function sendCommand(line) {
     else await btWrite.writeValueWithResponse(bytes);
     status.textContent = "已发送 " + line.trim();
     recordRow("command", [...Array(CSV_TASK_OFFSET).fill(""), line.trim()]);
+    return true;
   } catch (e) {
     status.textContent = "发送失败 " + e.message;
+    return false;
   } finally {
     sending = false;
     setCommandAvailability();
@@ -1074,7 +1513,14 @@ function updateHud() {
 
 function loop() {
   try {
+    expireOriginRequest();
     updateNavigation();
+    if (st.mission && performance.now() - st.missionAt > 3000 &&
+        !document.getElementById("dMission").textContent.includes("遥测已过期")) {
+      updateMission();
+      if (st.driveStatus) updateDriveStatus();
+      setCommandAvailability();
+    }
     if (st.driveStatus && performance.now() - st.driveAt > 3000 &&
         document.getElementById("dDriveFault").textContent !== "驱动遥测已过期") updateDriveStatus();
     if (st.obstacleStatus && performance.now() - st.obstacleAt > 3000 &&
@@ -1095,7 +1541,7 @@ function loop() {
 /* ------------------------------------------------------------------ 事件 */
 document.getElementById("btnConnect").onclick = connectBt;
 document.getElementById("btnSim").onclick = toggleSim;
-document.getElementById("btnGoto").onclick = () => {
+function sendManualTarget() {
   const x = document.getElementById("goalX").value;
   const y = document.getElementById("goalY").value;
   try {
@@ -1105,19 +1551,75 @@ document.getElementById("btnGoto").onclick = () => {
   } catch (e) {
     document.getElementById("dCmd").textContent = e.message;
   }
+}
+document.getElementById("btnGoto").onclick = sendManualTarget;
+document.getElementById("btnKnownTrial").onclick = () => {
+  const values = { startXCell: "0", startYCell: "1", originHeading: "90", exitXCell: "2", exitYCell: "3" };
+  for (const [id, value] of Object.entries(values)) document.getElementById(id).value = value;
+  document.getElementById("dCmd").textContent = "已填入已知组。请核对车头朝向，设置起点和出口。";
 };
+document.getElementById("btnOrigin").onclick = async () => {
+  if (document.getElementById("btnOrigin").disabled) return;
+  const x = document.getElementById("startXCell").value;
+  const y = document.getElementById("startYCell").value;
+  const heading = document.getElementById("originHeading").value;
+  try {
+    const command = Part2Protocol.originCommand(x, y, heading);
+    const request = { xCell: Number(x), yCell: Number(y), heading: Number(heading), sentAt: performance.now() };
+    st.originPending = request;
+    st.originError = "";
+    updateOriginStatus();
+    if (!(await sendCommand(command)) && st.originPending === request) {
+      st.originPending = null;
+      st.originError = "发送起点失败，请检查蓝牙连接后重试。";
+      updateOriginStatus();
+      setCommandAvailability();
+    }
+  } catch (e) {
+    document.getElementById("dCmd").textContent = e.message;
+  }
+};
+document.getElementById("btnExit").onclick = () => {
+  const x = document.getElementById("exitXCell").value;
+  const y = document.getElementById("exitYCell").value;
+  try {
+    const command = Part2Protocol.mazeExitCommand(x, y);
+    st.draftGoal = Part2Protocol.mazePosition(Number(x), Number(y));
+    sendCommand(command);
+  } catch (e) {
+    document.getElementById("dCmd").textContent = e.message;
+  }
+};
+document.getElementById("btnStart").onclick = () => {
+  if (!st.mission || document.getElementById("btnStart").disabled) return;
+  const { exitX, exitY } = st.mission;
+  const origin = st.mazeOrigin;
+  const details = origin?.revision ? `起点为 (${origin.xCell}, ${origin.yCell}) 格，出口为 ${formatMazePosition(exitX, exitY)}。` :
+    `出口为 ${formatPosition(exitX, exitY)}。小车当前位置将作为任务起点。`;
+  if (window.confirm(`启动自主导航？${details}`)) {
+    sendCommand("START\r\n");
+  }
+};
+document.getElementById("btnHome").onclick = () => {
+  const mission = st.mission;
+  const home = mission?.homeX === undefined ? "" : " " + formatPosition(mission.homeX, mission.homeY);
+  if (window.confirm(`使用当前占据栅格返回任务起点${home}？`)) sendCommand("HOME\r\n");
+};
+document.getElementById("btnMode").onclick = () => sendCommand("MODE\r\n");
 document.getElementById("btnStop").onclick = () => sendCommand("STOP\r\n");
 for (const id of ["goalX", "goalY"]) {
   document.getElementById(id).addEventListener("input", () => { st.draftGoal = null; });
 }
 document.getElementById("btnReset").onclick = () => {
   st.polar.zoom = 1; st.polar.rot = 0;
-  st.map.zoom = 22; st.map.panX = 0; st.map.panY = 0;
+  resetMapView();
 };
 document.getElementById("btnClear").onclick = () => {
   st.pts = []; st.trail = []; st.sweep = 0; st.scanFrames = 0;
   st.bins.fill(0);
   st.grid.clear(); st.evts = []; st.gyro = 0; st.lastTh = null;   /* PATCHED_DASH2 */
+  st.ogm = null;
+  updateMission();
   renderEvts(); updateHud();
 };
 document.getElementById("btnRec").onclick = () => {

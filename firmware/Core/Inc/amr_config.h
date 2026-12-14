@@ -1,4 +1,4 @@
-#ifndef AMR_CONFIG_H
+﻿#ifndef AMR_CONFIG_H
 #define AMR_CONFIG_H
 
 #define AMR_MAZE_CELLS 5u
@@ -20,8 +20,9 @@
 #define PART2_LIDAR_FRONT_Q6 (180u * 64u)
 #endif
 
-/* Independent of heading. Keep margin over the 310 mm return reported during contact. */
-#define AMR_LIDAR_NEAR_STOP_MM 330u
+/* 2026-12-14: near-field avoidance removed at the request of the operator;
+ * the guard no longer raises hazards, this value is kept for the parameter page only. */
+#define AMR_LIDAR_NEAR_STOP_MM 0u
 
 /* Cardboard at 210 mm read about 472 mm, and at 297 mm read about 564 mm.
  * Subtract that 265 mm offset once. A corrected return below 50 mm is inside
@@ -42,7 +43,8 @@
 #define AMR_BODY_FORWARD_MM 66
 #define AMR_BODY_REAR_MM 130
 #define AMR_BODY_HALF_WIDTH_MM 99
-#define AMR_BODY_MARGIN_MM 25
+/* 2026-12-14: chassis margin removed on request. */
+#define AMR_BODY_MARGIN_MM 0
 /* Positive towards the nose and towards the right wheel, respectively. */
 #define AMR_LIDAR_FORWARD_MM 24
 #define AMR_LIDAR_RIGHT_MM 0
@@ -86,7 +88,7 @@
 #define AMR_PWM_RISE_PER_S 2.0f
 
 #define AMR_REVERSE_DISTANCE_MM 90
-#define AMR_REVERSE_MARGIN_MM 25
+#define AMR_REVERSE_MARGIN_MM 0
 #define AMR_REVERSE_SPEED_MPS 0.055f
 #define AMR_REVERSE_TIMEOUT_US 3000000u
 

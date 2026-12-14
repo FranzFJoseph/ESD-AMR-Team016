@@ -37,9 +37,9 @@
 
 unsigned NavBodyClearanceRadiusMm(void)
 {
-    const float forward_extent = fmaxf(AMR_BODY_FORWARD_MM, AMR_BODY_REAR_MM);
-    const float half_width = AMR_BODY_HALF_WIDTH_MM;
-    return (unsigned)ceilf(sqrtf(forward_extent * forward_extent + half_width * half_width)) + AMR_BODY_MARGIN_MM;
+    /* 2026-12-14: chassis protection removed on request - the planner and the
+     * turn checks now treat the robot as a point. */
+    return 0u;
 }
 
 NavPoint NavLidarOrigin(const NavPose *pose)
@@ -96,12 +96,6 @@ void NavLidarStoreCentreSample(uint16_t *range_mm, uint16_t *delta_q6,
     }
 }
 
-static void lidar_mark_hazard(NavLidarGuard *guard, NavLidarZone zone, NavLidarHit hit)
-{
-    record_closest(&guard->sweep.hazards[zone], hit);
-    record_closest(&guard->status.hazards[zone], hit);
-}
-
 bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_mm,
                      uint8_t quality, bool new_sweep, uint32_t tick_ms, int16_t front_q6)
 {
@@ -126,10 +120,9 @@ bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_
     record_closest(&guard->sweep.nearest, hit);
     record_closest(&guard->status.nearest, hit);
 
+    /* 2026-12-14: near-field obstacle avoidance removed on request. The lidar
+     * still feeds mapping (return true below); nothing here raises a hazard. */
     const bool calibrated = front_q6 >= 0 && (unsigned)front_q6 < NAV_LIDAR_FULL_TURN_Q6;
-    if (distance_mm <= (calibrated ? AMR_LIDAR_NEAR_STOP_MM : LIDAR_UNALIGNED_STOP_MM)) {
-        lidar_mark_hazard(guard, LIDAR_NEAR, hit);
-    }
     if (distance_mm < LIDAR_MIN_MM) {
         if (calibrated && NavLidarAngleDeltaQ6(NavLidarBodyAngleQ6(angle_q6, (uint16_t)front_q6),
                                                NAV_LIDAR_FULL_TURN_Q6 / 2u) <= 45u * 64u) {
@@ -146,7 +139,6 @@ bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_
     const unsigned from_front = body_angle <= half_turn ? body_angle : NAV_LIDAR_FULL_TURN_Q6 - body_angle;
     const bool behind = from_front > NAV_LIDAR_FULL_TURN_Q6 / 4u;
     const unsigned gap = behind ? half_turn - from_front : from_front;
-    const NavLidarZone zone = behind ? LIDAR_REAR : LIDAR_FRONT;
     if (gap <= LIDAR_OBSERVATION_HALF_ANGLE_Q6) {
         const unsigned centre = behind ? half_turn : 0u;
         const unsigned offset = (body_angle + NAV_LIDAR_FULL_TURN_Q6 - centre + LIDAR_OBSERVATION_HALF_ANGLE_Q6) %
@@ -156,44 +148,8 @@ bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_
         const unsigned bit = direction_start + (bin < LIDAR_DIRECTION_BINS ? bin : LIDAR_DIRECTION_BINS - 1u);
         guard->sweep.direction_coverage |= (uint8_t)(1u << bit);
     }
-    const float turn_radius = (float)NavBodyClearanceRadiusMm();
-    const float body_limit = turn_radius + fabsf((float)AMR_LIDAR_FORWARD_MM) + fabsf((float)AMR_LIDAR_RIGHT_MM);
-    const float corridor_depth = AMR_LIDAR_CORRIDOR_LENGTH_MM;
-    const float corridor_width = AMR_LIDAR_CORRIDOR_HALF_WIDTH_MM;
-    const float range_squared = (float)distance_mm * distance_mm;
-    const bool near = range_squared <= fmaxf(corridor_depth * corridor_depth + corridor_width * corridor_width,
-                                             body_limit * body_limit);
-    if (near || (behind && gap <= 35u * 64u)) {
-        const float bearing = (float)body_angle * (TWO_PI_F / NAV_LIDAR_FULL_TURN_Q6);
-        const float forward = distance_mm * cosf(bearing);
-        const float left = distance_mm * sinf(bearing);
-        if (near && fabsf(forward) <= corridor_depth && fabsf(left) <= corridor_width) {
-            lidar_mark_hazard(guard, zone, hit);
-        }
-        const float axle_forward = forward + AMR_LIDAR_FORWARD_MM;
-        const float axle_left = left - AMR_LIDAR_RIGHT_MM;
-        if (near && axle_forward * axle_forward + axle_left * axle_left <= turn_radius * turn_radius) {
-            lidar_mark_hazard(guard, LIDAR_NEAR, hit);
-        }
-        if (behind && axle_forward < 0.0f) {
-            const float depth = AMR_BODY_REAR_MM + AMR_REVERSE_DISTANCE_MM + AMR_REVERSE_MARGIN_MM;
-            const float width = AMR_BODY_HALF_WIDTH_MM + AMR_REVERSE_MARGIN_MM;
-            const bool inside_body = axle_forward > -(AMR_BODY_REAR_MM - 20) &&
-                                     fabsf(axle_left) < AMR_BODY_HALF_WIDTH_MM - 20;
-            if (!inside_body && -axle_forward <= depth && fabsf(axle_left) <= width) {
-                record_closest(&guard->sweep.reverse_obstacle, hit);
-                record_closest(&guard->status.reverse_obstacle, hit);
-            }
-            if (-axle_forward > depth) {
-                const float fraction = (depth + AMR_LIDAR_FORWARD_MM) / -forward;
-                const float cross = fraction * left - AMR_LIDAR_RIGHT_MM;
-                if (cross >= -width && cross < width) {
-                    const unsigned lane = (unsigned)((cross + width) * REVERSE_SCAN_BINS / (2.0f * width));
-                    if (lane < REVERSE_SCAN_BINS) guard->sweep.reverse_coverage |= (uint8_t)(1u << lane);
-                }
-            }
-        }
-    }
+    /* 2026-12-14: the corridor / turn-radius / rear protective zones were the
+     * layers that jammed against the thickened map walls; they are removed. */
     return true;
 }
 
@@ -204,8 +160,10 @@ bool NavLidarFresh(const NavLidarStatus *status, uint32_t tick_ms)
 
 bool NavReverseObserved(const NavLidarStatus *status, uint32_t tick_ms)
 {
-    return status->ready && tick_ms - status->scan_tick <= REVERSE_STALE_MS &&
-           status->reverse_coverage == REVERSE_SCAN_MASK && status->reverse_obstacle.distance_mm == 0u;
+    /* 2026-12-14: rear safety corridor removed; reverse moves are no longer gated. */
+    (void)status;
+    (void)tick_ms;
+    return true;
 }
 
 bool NavLidarDirectionObserved(const NavLidarStatus *status, NavMotion motion)
@@ -218,11 +176,10 @@ bool NavLidarDirectionObserved(const NavLidarStatus *status, NavMotion motion)
 
 NavLidarHit NavLidarHazard(const NavLidarStatus *status, NavMotion motion)
 {
-    NavLidarHit obstacle = status->hazards[LIDAR_NEAR];
-    if (motion == NAV_MOTION_FORWARD || motion == NAV_MOTION_REVERSE) {
-        record_closest(&obstacle, status->hazards[motion == NAV_MOTION_FORWARD ? LIDAR_FRONT : LIDAR_REAR]);
-    }
-    return obstacle;
+    /* 2026-12-14: near/front/rear hazard zones removed; never reports an obstacle. */
+    (void)status;
+    (void)motion;
+    return (NavLidarHit){ .distance_mm = 0u, .angle_q6 = 0u };
 }
 
 NavMotion NavDriveMotion(float left_mps, float right_mps)

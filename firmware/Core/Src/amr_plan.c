@@ -356,6 +356,9 @@ static bool circle_clear(const AmrMap *map, NavPoint at, int x, int y, float rad
 
 static bool footprint_clear(const AmrMap *map, NavPoint at, int x, int y)
 {
+    (void)at;
+    /* 2026-12-14: zero clearance means the cell itself is the only test. */
+    if (footprint.radius_mm == 0u) return AmrMapCell(map, x, y) != AMR_CELL_OCCUPIED;
     return circle_clear(map, at, x, y, 0.001f * footprint.radius_mm, footprint.hard_cells + 1);
 }
 

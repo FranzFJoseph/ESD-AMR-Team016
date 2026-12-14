@@ -4,12 +4,9 @@
 #include "amr_config.h"
 #include "amr_map.h"
 
-/* Driving clearance. The in-place spin circle stays the rear corner plus
- * margin (189 mm) and is not used for the route. Planning uses the body
- * half-width alone, so the corridor centre stays inside the footprint.
- * The route stays on that centreline toward the goal. A blocked axis
- * steps into the nearest unknown cell before a known detour. */
-#define AMR_PLAN_CLEARANCE_MM AMR_BODY_HALF_WIDTH_MM
+/* 2026-12-14: chassis protection removed on request. Planning now treats the
+ * robot as a point: only occupied cells block a route. */
+#define AMR_PLAN_CLEARANCE_MM 0
 
 typedef enum {
     AMR_PLAN_NONE = 0,

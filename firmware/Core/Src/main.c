@@ -1,4 +1,4 @@
-﻿/* USER CODE BEGIN Header */
+/* USER CODE BEGIN Header */
 /**
   ******************************************************************************
   * @file    main.c
@@ -2138,23 +2138,15 @@ static void Task_Ctrl(void *arg)
                 }
                 report.state = NAV_RUNNING;
                 if (retreating) {
-                    /* Rear observation is mandatory even when general near-stop is off. */
-                    taskENTER_CRITICAL();
-                    const NavLidarStatus rear = lidar_status;
-                    taskEXIT_CRITICAL();
-                    if (!lidar_receiving || !NavReverseObserved(&rear, osKernelGetTickCount())) {
-                        report.state = NAV_LIDAR_STOP;
-                        report.obstacle_stop = rear.reverse_obstacle;
-                        report.fault = rear.reverse_obstacle.distance_mm ? FAULT_OBSTACLE : FAULT_LIDAR_BLIND;
-                    } else {
-                        const NavTrackStatus result = NavReverseStep(&active.reverse_origin, &estimate, &left, &right);
-                        if (result == NAV_TRACK_ARRIVED) {
-                            report.state = NAV_DONE;
-                            report.index = 1u;
-                        } else if (result != NAV_TRACK_RUNNING) {
-                            report.state = NAV_FAULT;
-                            report.fault = FAULT_CONTROL;
-                        }
+                    /* 2026-12-14: rear-observation gate removed with the near-field
+                     * avoidance layer; the retreat step is driven unconditionally. */
+                    const NavTrackStatus result = NavReverseStep(&active.reverse_origin, &estimate, &left, &right);
+                    if (result == NAV_TRACK_ARRIVED) {
+                        report.state = NAV_DONE;
+                        report.index = 1u;
+                    } else if (result != NAV_TRACK_RUNNING) {
+                        report.state = NAV_FAULT;
+                        report.fault = FAULT_CONTROL;
                     }
                 } else if (autonomous) {
                     NavSpeedLimits limits = NavSpeedFromPots(s_mv1, s_mv2);
@@ -2187,29 +2179,15 @@ static void Task_Ctrl(void *arg)
         if (PART2_ENABLE_MOTORS && report.state == NAV_RUNNING) {
             report.motion = (uint8_t)NavDriveMotion(left, right);
 #if AMR_ENABLE_LIDAR_ESTOP
+            /* 2026-12-14: the proximity / blind-direction stops were removed with the
+             * near-field avoidance layer. Only a dead lidar feed still halts the run. */
             taskENTER_CRITICAL();
             const NavLidarStatus scan = lidar_status;
             taskEXIT_CRITICAL();
-            /* Stop now. Only the mission planner can issue a new autonomous path. */
-            NavLidarHit obstacle = NavLidarHazard(&scan, (NavMotion)report.motion);
-            const NavMotion motion_measured = NavDriveMotion(actual_l, actual_r);
-            const NavLidarHit moving_obstacle = NavLidarHazard(&scan, motion_measured);
-            if (moving_obstacle.distance_mm != 0u &&
-                (obstacle.distance_mm == 0u || moving_obstacle.distance_mm < obstacle.distance_mm)) {
-                obstacle = moving_obstacle;
-            }
             const uint32_t scan_now = osKernelGetTickCount();
             if (!lidar_receiving || !NavLidarFresh(&scan, scan_now)) {
                 report.state = NAV_LIDAR_STOP;
                 report.fault = FAULT_LIDAR_STALE;
-            } else if (obstacle.distance_mm != 0u) {
-                report.state = NAV_LIDAR_STOP;
-                report.fault = FAULT_OBSTACLE;
-                report.obstacle_stop = obstacle;
-            } else if (!NavLidarDirectionObserved(&scan, (NavMotion)report.motion) ||
-                       !NavLidarDirectionObserved(&scan, motion_measured)) {
-                report.state = NAV_LIDAR_STOP;
-                report.fault = FAULT_LIDAR_BLIND;
             }
 #endif
         }

@@ -2,7 +2,9 @@
 #define AMR_CONFIG_H
 
 #define AMR_MAZE_CELLS 5u
-#define AMR_MAZE_CELL_MM 700
+/* Measured wall-to-wall on 2026-12-09: left perpendicular 310 mm,
+ * right 367 mm. The maze pitch follows that clear width. */
+#define AMR_MAZE_CELL_MM 677
 #define AMR_ORIGIN_START_TOLERANCE_M 0.15f
 
 /* Maze coordinates count cell centres from the bottom-left cell. */

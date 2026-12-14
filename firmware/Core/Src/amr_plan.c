@@ -6,8 +6,22 @@
 
 #define GRID_WORDS ((AMR_MAP_CELLS + 31) / 32)
 #define GRID_BLOCKS ((GRID_WORDS + 31) / 32)
-#define PREFERRED_EXTRA_MM 50
-#define OPEN_BUCKETS 3u
+/* If the exact exit cell kisses a mapped wall, stop at a clear cell this
+ * close instead of reporting no route. Two grid cells stay inside one maze cell. */
+#define GOAL_APPROACH_CELLS 2
+/* Step cost grows by 2 for each missing cell of wall clearance, up to this
+ * cap. f therefore moves in steps of 2, and the bucket count is one more
+ * than the largest step. */
+#define CENTER_GAP_CELLS 5
+#define CENTER_DEFICIT_CAP 3u
+#define OPEN_BUCKETS 6u
+/* A shortcut may cross unknown space, but not the cells against a wall. */
+#define ROUTE_MIN_GAP 3u
+/* A chord counts as axis-aligned when the short side is under this. */
+#define AXIS_SLACK_M (0.55f * AMR_CELL_M)
+/* Snap a leg onto the corridor centre only when the free channel is about
+ * one maze pitch wide. A plaza has no single centre line. */
+#define CHANNEL_MAX_M 0.72f
 #define REJECT_RADIUS_M (3.0f * AMR_CELL_M)
 /* Same-f successors that step toward the goal. Depth-first order reaches the
  * goal before the rest of the equal-f contour is expanded. */
@@ -22,18 +36,20 @@ typedef struct {
 } GridBits;
 
 static GridBits clearance;
-static GridBits preferred;
 static GridBits closed;
+static uint8_t wall_gap[AMR_MAP_CELLS];
 static GridBits open[OPEN_BUCKETS];
 static uint8_t parent[(AMR_MAP_CELLS + 3) / 4];
 static uint16_t hot[HOT_CAP];
 static unsigned hot_count;
 static NavPoint smooth_raw[RAW_CORNER_CAP + 1u];
 static NavPoint smooth_kept[NAV_MAX_WAYPOINTS];
+static NavPoint centered_points[NAV_MAX_WAYPOINTS];
+static NavPath centered_path;
 
 static struct {
-    int radius_mm, hard_cells, preferred_cells;
-    int8_t hard[AMR_MAP_SIZE], preferred[AMR_MAP_SIZE];
+    int radius_mm, hard_cells;
+    int8_t hard[AMR_MAP_SIZE];
 } footprint;
 
 /* Neighbors are indexed so the opposite direction is (direction ^ 1). */
@@ -244,13 +260,10 @@ static int clearance_span(int row, int radius, int extent)
 static void init_footprint(void)
 {
     if (footprint.radius_mm != 0) return;
-    footprint.radius_mm = (int)NavBodyClearanceRadiusMm();
-    const int preferred_radius = footprint.radius_mm + PREFERRED_EXTRA_MM;
+    footprint.radius_mm = AMR_PLAN_CLEARANCE_MM;
     footprint.hard_cells = (footprint.radius_mm + AMR_CELL_MM / 2) / AMR_CELL_MM;
-    footprint.preferred_cells = (preferred_radius + AMR_CELL_MM / 2) / AMR_CELL_MM;
-    for (int row = 0; row <= footprint.preferred_cells; ++row) {
+    for (int row = 0; row <= footprint.hard_cells; ++row) {
         footprint.hard[row] = (int8_t)clearance_span(row, footprint.radius_mm, footprint.hard_cells);
-        footprint.preferred[row] = (int8_t)clearance_span(row, preferred_radius, footprint.preferred_cells);
     }
 }
 
@@ -258,6 +271,45 @@ static bool inside_clearance_border(int x, int y)
 {
     return x >= footprint.hard_cells && y >= footprint.hard_cells &&
            x < AMR_MAP_SIZE - footprint.hard_cells && y < AMR_MAP_SIZE - footprint.hard_cells;
+}
+
+/* Manhattan distance in cells to the nearest occupied cell or map edge. */
+static void build_wall_gap(const AmrMap *map)
+{
+    for (int y = 0; y < (int)AMR_MAP_SIZE; ++y) {
+        for (int x = 0; x < (int)AMR_MAP_SIZE; ++x) {
+            const unsigned index = cell_index(x, y);
+            if (AmrMapCell(map, x, y) == AMR_CELL_OCCUPIED) {
+                wall_gap[index] = 0u;
+                continue;
+            }
+            const int from_left = x == 0 ? 0 : (int)wall_gap[index - 1u] + 1;
+            const int from_above = y == 0 ? 0 : (int)wall_gap[index - AMR_MAP_SIZE] + 1;
+            const int gap = from_left < from_above ? from_left : from_above;
+            wall_gap[index] = (uint8_t)(gap > 255 ? 255 : gap);
+        }
+    }
+    for (int y = (int)AMR_MAP_SIZE - 1; y >= 0; --y) {
+        for (int x = (int)AMR_MAP_SIZE - 1; x >= 0; --x) {
+            const unsigned index = cell_index(x, y);
+            const int from_right = x + 1 == (int)AMR_MAP_SIZE ? 0 : (int)wall_gap[index + 1u] + 1;
+            const int from_below = y + 1 == (int)AMR_MAP_SIZE ? 0 : (int)wall_gap[index + AMR_MAP_SIZE] + 1;
+            int gap = wall_gap[index];
+            if (from_right < gap) gap = from_right;
+            if (from_below < gap) gap = from_below;
+            wall_gap[index] = (uint8_t)gap;
+        }
+    }
+}
+
+/* Zero on the corridor centreline. Farther into open unknown space is as
+ * costly as hugging the wall, so the route does not drift off the axis. */
+static unsigned center_deficit(int x, int y)
+{
+    const unsigned gap = wall_gap[cell_index(x, y)];
+    const unsigned delta = gap > CENTER_GAP_CELLS ? gap - CENTER_GAP_CELLS :
+                           CENTER_GAP_CELLS - gap;
+    return delta > CENTER_DEFICIT_CAP ? CENTER_DEFICIT_CAP : delta;
 }
 
 static void build_clearance(const AmrMap *map)
@@ -268,26 +320,21 @@ static void build_clearance(const AmrMap *map)
         unsigned end = cell_index((int)AMR_MAP_SIZE - footprint.hard_cells, y);
         for (unsigned index = begin; index < end; ++index) bits_mark(&clearance, index);
     }
-    preferred = clearance;
     for (int y = 0; y < (int)AMR_MAP_SIZE; ++y) {
         for (int x = 0; x < (int)AMR_MAP_SIZE; ++x) {
             if (AmrMapCell(map, x, y) != AMR_CELL_OCCUPIED) continue;
-            for (int row = -footprint.preferred_cells; row <= footprint.preferred_cells; ++row) {
-                int abs_row = absolute(row);
-                int soft_width = footprint.preferred[abs_row];
-                int hard_width = footprint.hard[abs_row];
-                for (int col = -soft_width; col <= soft_width; ++col) {
+            for (int row = -footprint.hard_cells; row <= footprint.hard_cells; ++row) {
+                int hard_width = footprint.hard[absolute(row)];
+                for (int col = -hard_width; col <= hard_width; ++col) {
                     if (inside_clearance_border(x + col, y + row)) {
-                        unsigned index = cell_index(x + col, y + row);
-                        bits_unmark(&preferred, index);
-                        if (absolute(col) <= hard_width) bits_unmark(&clearance, index);
+                        bits_unmark(&clearance, cell_index(x + col, y + row));
                     }
                 }
             }
         }
     }
     bits_index_blocks(&clearance);
-    bits_index_blocks(&preferred);
+    build_wall_gap(map);
 }
 
 static bool footprint_clear(const AmrMap *map, NavPoint at, int x, int y)
@@ -374,6 +421,8 @@ static bool reconstruct(unsigned start, unsigned target, NavPoint endpoint, unsi
 
 static bool path_is_clear(const AmrMap *map, const NavPose *pose, const NavPath *path,
                           uint16_t waypoint_index, bool allow_unknown);
+static void center_route(const AmrMap *map, const NavPose *pose, NavPath *path,
+                         const AmrPlanBlockedStep *blocked, uint8_t blocked_count);
 
 static bool segment_is_clear(const AmrMap *map, NavPoint from, NavPoint to,
                              const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
@@ -386,7 +435,25 @@ static bool segment_is_clear(const AmrMap *map, NavPoint from, NavPoint to,
     return blocked_count == 0u || AmrPlanPathAvoids(&pose, &segment, 0u, blocked, blocked_count);
 }
 
-/* Replace grid corners with the longest collision-free chords. The endpoint stays. */
+/* True when the chord stays off the wall margin. Unknown cells are allowed. */
+static bool line_keeps_gap(NavPoint from, NavPoint to)
+{
+    const float span = fmaxf(fabsf(to.x_m - from.x_m), fabsf(to.y_m - from.y_m));
+    unsigned samples = (unsigned)ceilf(span / (0.5f * AMR_CELL_M));
+    if (samples < 1u) samples = 1u;
+    for (unsigned sample = 0; sample <= samples; ++sample) {
+        const float fraction = (float)sample / (float)samples;
+        const float x_m = from.x_m + fraction * (to.x_m - from.x_m);
+        const float y_m = from.y_m + fraction * (to.y_m - from.y_m);
+        int x, y;
+        if (!AmrMapWorldToCell(x_m, y_m, &x, &y)) return false;
+        if (wall_gap[cell_index(x, y)] < ROUTE_MIN_GAP) return false;
+    }
+    return true;
+}
+
+/* Long chords may be diagonal. They are kept only when they do not skim a wall.
+ * The single step between corners always stays, so a narrow gap is still usable. */
 static bool shorten_path(const AmrMap *map, const NavPose *pose, unsigned raw_count,
                          const AmrPlanBlockedStep *blocked, uint8_t blocked_count, NavPath *path)
 {
@@ -398,7 +465,10 @@ static bool shorten_path(const AmrMap *map, const NavPose *pose, unsigned raw_co
     while (anchor + 1u < count) {
         unsigned next = count - 1u;
         while (next > anchor + 1u &&
-               !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count)) {
+               ((fabsf(smooth_raw[next].x_m - smooth_raw[anchor].x_m) > AXIS_SLACK_M &&
+                 fabsf(smooth_raw[next].y_m - smooth_raw[anchor].y_m) > AXIS_SLACK_M) ||
+                !line_keeps_gap(smooth_raw[anchor], smooth_raw[next]) ||
+                !segment_is_clear(map, smooth_raw[anchor], smooth_raw[next], blocked, blocked_count))) {
             --next;
         }
         if (next == anchor + 1u &&
@@ -461,10 +531,38 @@ static bool build_path(const AmrMap *map, NavPath *path, const NavPose *pose, un
     }
     if (path->count != 0u && path_accepts_blocks(pose, path, blocked, blocked_count)) {
         smooth_departure(map, pose, path, blocked, blocked_count);
+        center_route(map, pose, path, blocked, blocked_count);
         return true;
     }
     path->count = 0u;
     return false;
+}
+
+/* The exit point itself can sit inside a mapped wall. A clear cell within
+ * two steps is still inside the same maze cell, so the last turn can finish
+ * there instead of the search reporting no route. */
+static bool approachable_goal(const AmrMap *map, int gx, int gy, int *ax, int *ay, NavPoint *at)
+{
+    int best = INT32_MAX;
+    bool found = false;
+    for (int y = gy - GOAL_APPROACH_CELLS; y <= gy + GOAL_APPROACH_CELLS; ++y) {
+        for (int x = gx - GOAL_APPROACH_CELLS; x <= gx + GOAL_APPROACH_CELLS; ++x) {
+            if (x < 0 || y < 0 || x >= (int)AMR_MAP_SIZE || y >= (int)AMR_MAP_SIZE) continue;
+            if (!inside_clearance_border(x, y)) continue;
+            const int score = manhattan(x, y, gx, gy);
+            if (score == 0 || score > GOAL_APPROACH_CELLS || score >= best) continue;
+            const unsigned cell = cell_index(x, y);
+            if (!bits_has(&clearance, cell) || AmrMapCell(map, x, y) == AMR_CELL_OCCUPIED) continue;
+            const NavPoint centre = AmrMapCellCenter(x, y);
+            if (!footprint_clear(map, centre, x, y)) continue;
+            *ax = x;
+            *ay = y;
+            *at = centre;
+            best = score;
+            found = true;
+        }
+    }
+    return found;
 }
 
 AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPoint goal,
@@ -482,23 +580,45 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
         AmrMapCell(map, sx, sy) == AMR_CELL_OCCUPIED) return AMR_PLAN_NONE;
 
     init_footprint();
-    /* A fully observed straight line skips A*. Unknown cells wait for the search. */
-    if (AmrMapCell(map, gx, gy) == AMR_CELL_FREE) {
+    if (!footprint_clear(map, (NavPoint){pose->x_m, pose->y_m}, sx, sy)) return AMR_PLAN_NONE;
+    build_clearance(map);
+    /* An observed straight line skips A* when it does not skim a wall.
+     * A line along the wall margin waits for the search, which prefers the middle. */
+    if (AmrMapCell(map, gx, gy) == AMR_CELL_FREE &&
+        (fabsf(goal.x_m - pose->x_m) <= AXIS_SLACK_M ||
+         fabsf(goal.y_m - pose->y_m) <= AXIS_SLACK_M) &&
+        line_keeps_gap((NavPoint){pose->x_m, pose->y_m}, goal)) {
         path->count = 1u;
         path->points[0] = goal;
         if (path_is_clear(map, pose, path, 0u, false) &&
             path_accepts_blocks(pose, path, blocked, blocked_count)) {
-            return AMR_PLAN_GOAL;
+            center_route(map, pose, path, blocked, blocked_count);
+            if (path->count != 0u &&
+                path->points[path->count - 1u].x_m == goal.x_m &&
+                path->points[path->count - 1u].y_m == goal.y_m &&
+                path_is_clear(map, pose, path, 0u, false) &&
+                path_accepts_blocks(pose, path, blocked, blocked_count)) {
+                return AMR_PLAN_GOAL;
+            }
         }
         path->count = 0u;
     }
-    if (!footprint_clear(map, (NavPoint){pose->x_m, pose->y_m}, sx, sy)) return AMR_PLAN_NONE;
-    build_clearance(map);
     unsigned start = cell_index(sx, sy);
     unsigned target = cell_index(gx, gy);
     const AmrCell goal_cell = AmrMapCell(map, gx, gy);
     bool target_clear = bits_has(&clearance, target) && goal_cell != AMR_CELL_OCCUPIED &&
                         footprint_clear(map, goal, gx, gy);
+    if (!target_clear) {
+        int ax, ay;
+        NavPoint at;
+        if (approachable_goal(map, gx, gy, &ax, &ay, &at)) {
+            gx = ax;
+            gy = ay;
+            goal = at;
+            target = cell_index(gx, gy);
+            target_clear = true;
+        }
+    }
     if (!target_clear && !allow_frontiers) return AMR_PLAN_NONE;
 
     memset(&closed, 0, sizeof closed);
@@ -511,8 +631,8 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
     int best_score = INT32_MAX;
     int best_heuristic = INT32_MAX;
 
-    /* A step costs 1 with preferred clearance or 3 in the margin next to it.
-       With Manhattan h, f = g + h only increases by 0, 2, or 4. */
+    /* Toward the goal on the centreline is cheapest. A blocked axis steps into
+       the nearest unknown cell before any known detour. */
     for (;;) {
         unsigned cell;
         unsigned skipped = 0;
@@ -553,11 +673,14 @@ AmrPlanResult AmrPlanRouteAvoiding(const AmrMap *map, const NavPose *pose, NavPo
             if (bits_has(&closed, neighbor) || !bits_has(&clearance, neighbor) ||
                 next_cell == AMR_CELL_OCCUPIED ||
                 step_blocked((AmrPlanBlockedStep){(uint16_t)cell, (uint8_t)i}, blocked, blocked_count)) continue;
-            /* Unknown space costs the same as the wall margin, so a known free
-             * corridor wins, but an unscanned goal is still reachable. */
-            const bool known_preferred = next_cell == AMR_CELL_FREE && bits_has(&preferred, neighbor);
-            unsigned next_offset = (manhattan(nx, ny, gx, gy) < h ? 0u : 1u) +
-                                   (known_preferred ? 0u : 1u);
+            const bool closer = manhattan(nx, ny, gx, gy) < h;
+            const unsigned deficit = center_deficit(nx, ny);
+            /* 0: centreline toward the goal. 1: nearest unknown around a block.
+             * 2..4: off-axis progress. 5: a known detour. */
+            unsigned next_offset = 5u;
+            if (closer && deficit == 0u) next_offset = 0u;
+            else if (!closer && next_cell == AMR_CELL_UNKNOWN) next_offset = 1u;
+            else if (closer) next_offset = 1u + deficit;
             unsigned offset = 0;
             for (; offset < OPEN_BUCKETS; ++offset) {
                 unsigned candidate = (bucket + offset) % OPEN_BUCKETS;
@@ -653,4 +776,174 @@ bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
                       const NavPath *path, uint16_t waypoint_index)
 {
     return path_is_clear(map, pose, path, waypoint_index, true);
+}
+
+uint16_t AmrPlanOccupiedPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                               uint16_t waypoint_index)
+{
+    int x, y;
+    if (map == NULL || !valid_path(pose, path, waypoint_index) ||
+        !AmrMapWorldToCell(pose->x_m, pose->y_m, &x, &y) ||
+        AmrMapCell(map, x, y) == AMR_CELL_OCCUPIED) return waypoint_index;
+    NavPoint from = {pose->x_m, pose->y_m};
+    for (uint16_t i = waypoint_index; i < path->count; ++i) {
+        const NavPoint to = path->points[i];
+        int tx, ty;
+        if (!AmrMapWorldToCell(to.x_m, to.y_m, &tx, &ty)) return i;
+        const float span = fmaxf(fabsf(to.x_m - from.x_m), fabsf(to.y_m - from.y_m));
+        unsigned samples = (unsigned)ceilf(span / (0.5f * AMR_CELL_M));
+        if (samples < 1u) samples = 1u;
+        for (unsigned sample = 1; sample <= samples; ++sample) {
+            const float fraction = (float)sample / (float)samples;
+            int nx, ny;
+            if (sample == samples) {
+                nx = tx;
+                ny = ty;
+            } else if (!AmrMapWorldToCell(from.x_m + fraction * (to.x_m - from.x_m),
+                                          from.y_m + fraction * (to.y_m - from.y_m), &nx, &ny)) {
+                return i;
+            }
+            if (AmrMapCell(map, nx, ny) == AMR_CELL_OCCUPIED) return i;
+        }
+        from = to;
+    }
+    return path->count;
+}
+
+static bool point_drivable(const AmrMap *map, float x_m, float y_m)
+{
+    int x, y;
+    if (!AmrMapWorldToCell(x_m, y_m, &x, &y)) return false;
+    return AmrMapCell(map, x, y) != AMR_CELL_OCCUPIED &&
+           footprint_clear(map, (NavPoint){x_m, y_m}, x, y);
+}
+
+/* Midpoint of the drivable channel around an axis-aligned leg. A wide opening
+ * returns false so the leg stays where the search put it. */
+static bool channel_midpoint(const AmrMap *map, bool vertical, float along0, float along1,
+                             float across, float *mid)
+{
+    const float span = fabsf(along1 - along0);
+    unsigned samples = (unsigned)ceilf(span / (0.5f * AMR_CELL_M));
+    if (samples < 1u) samples = 1u;
+    if (samples > 48u) samples = 48u;
+    const float probe = 0.001f * (float)AMR_MAZE_CELL_MM + 0.001f * (float)footprint.radius_mm;
+    const float half_pitch = 0.0005f * (float)AMR_MAZE_CELL_MM;
+    const float radius = 0.001f * (float)footprint.radius_mm;
+    float low = -1.0e9f;
+    float high = 1.0e9f;
+    bool low_wall = false;
+    bool high_wall = false;
+    for (unsigned sample = 0; sample <= samples; ++sample) {
+        const float along = along0 + (along1 - along0) * ((float)sample / (float)samples);
+        float negative = across;
+        float positive = across;
+        bool neg_wall = false;
+        bool pos_wall = false;
+        for (float step = 0.5f * AMR_CELL_M; step <= probe; step += 0.5f * AMR_CELL_M) {
+            const float trial = across - step;
+            const float x_m = vertical ? trial : along;
+            const float y_m = vertical ? along : trial;
+            if (!point_drivable(map, x_m, y_m)) {
+                neg_wall = true;
+                break;
+            }
+            negative = trial;
+        }
+        for (float step = 0.5f * AMR_CELL_M; step <= probe; step += 0.5f * AMR_CELL_M) {
+            const float trial = across + step;
+            const float x_m = vertical ? trial : along;
+            const float y_m = vertical ? along : trial;
+            if (!point_drivable(map, x_m, y_m)) {
+                pos_wall = true;
+                break;
+            }
+            positive = trial;
+        }
+        if (negative > low) low = negative;
+        if (positive < high) high = positive;
+        low_wall = low_wall || neg_wall;
+        high_wall = high_wall || pos_wall;
+    }
+    if (low_wall && high_wall && high >= low && high - low <= CHANNEL_MAX_M) {
+        *mid = 0.5f * (low + high);
+    } else if (low_wall && !high_wall) {
+        *mid = low + half_pitch - radius;
+    } else if (high_wall && !low_wall) {
+        *mid = high - half_pitch + radius;
+    } else {
+        return false;
+    }
+    const float x_m = vertical ? *mid : along0;
+    const float y_m = vertical ? along0 : *mid;
+    if (!point_drivable(map, x_m, y_m)) return false;
+    return fabsf(*mid - across) >= 0.02f;
+}
+
+static bool append_waypoint(NavPath *path, NavPoint point)
+{
+    if (path->count > 0u) {
+        const NavPoint previous = path->points[path->count - 1u];
+        if (hypotf(point.x_m - previous.x_m, point.y_m - previous.y_m) < 0.02f) {
+            path->points[path->count - 1u] = point;
+            return true;
+        }
+    }
+    if (path->count >= NAV_MAX_WAYPOINTS) return false;
+    path->points[path->count++] = point;
+    return true;
+}
+
+/* Slide each horizontal or vertical leg into the middle of its corridor.
+ * If that moves the first leg off the axle, step sideways onto the line first. */
+static void center_route(const AmrMap *map, const NavPose *pose, NavPath *path,
+                         const AmrPlanBlockedStep *blocked, uint8_t blocked_count)
+{
+    if (path->count == 0u) return;
+    const uint16_t count = path->count;
+    const NavPoint goal = path->points[count - 1u];
+    const NavPoint original_first = path->points[0];
+    memcpy(centered_points, path->points, count * sizeof(NavPoint));
+
+    NavPoint previous = {pose->x_m, pose->y_m};
+    for (uint16_t i = 0; i < count; ++i) {
+        const float dx = fabsf(centered_points[i].x_m - previous.x_m);
+        const float dy = fabsf(centered_points[i].y_m - previous.y_m);
+        float mid;
+        if (dx <= AXIS_SLACK_M && dy > dx &&
+            channel_midpoint(map, true, previous.y_m, centered_points[i].y_m, previous.x_m, &mid)) {
+            centered_points[i].x_m = mid;
+            if (i > 0u) centered_points[i - 1u].x_m = mid;
+        } else if (dy <= AXIS_SLACK_M && dx > dy &&
+                   channel_midpoint(map, false, previous.x_m, centered_points[i].x_m, previous.y_m, &mid)) {
+            centered_points[i].y_m = mid;
+            if (i > 0u) centered_points[i - 1u].y_m = mid;
+        }
+        previous = centered_points[i];
+    }
+
+    centered_path.count = 0u;
+    const NavPoint arrived = centered_points[count - 1u];
+    const float moved_x = fabsf(centered_points[0].x_m - original_first.x_m);
+    const float moved_y = fabsf(centered_points[0].y_m - original_first.y_m);
+    const float run_dx = fabsf(centered_points[0].x_m - pose->x_m);
+    const float run_dy = fabsf(centered_points[0].y_m - pose->y_m);
+    bool fitted = true;
+    if (moved_x > 0.02f && run_dy >= run_dx) {
+        if (!append_waypoint(&centered_path, (NavPoint){centered_points[0].x_m, pose->y_m})) fitted = false;
+    } else if (moved_y > 0.02f && run_dx > run_dy) {
+        if (!append_waypoint(&centered_path, (NavPoint){pose->x_m, centered_points[0].y_m})) fitted = false;
+    }
+    for (uint16_t i = 0; i + 1u < count; ++i) {
+        if (!append_waypoint(&centered_path, centered_points[i])) fitted = false;
+    }
+    if (hypotf(arrived.x_m - goal.x_m, arrived.y_m - goal.y_m) >= 0.02f &&
+        !append_waypoint(&centered_path, arrived)) fitted = false;
+    if (!append_waypoint(&centered_path, goal)) fitted = false;
+    if (!fitted || centered_path.count == 0u ||
+        !path_is_clear(map, pose, &centered_path, 0u, true) ||
+        !path_accepts_blocks(pose, &centered_path, blocked, blocked_count)) {
+        return;
+    }
+    *path = centered_path;
 }

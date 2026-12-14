@@ -22,7 +22,7 @@ const Part2Protocol = (() => {
   const integer = /^-?\d+$/;
   const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
   const mazeSize = 5;
-  const mazeCellMm = 700;
+  const mazeCellMm = 677;
   const originHeadings = [0, 90, 180, 270];
   const validMazeCell = (x, y) => [x, y].every(value => Number.isInteger(value) && value >= 0 && value < mazeSize);
 
@@ -181,10 +181,10 @@ const Part2Protocol = (() => {
     return { x: xCell * mazeCellMm / 1000, y: yCell * mazeCellMm / 1000 };
   }
 
-  /* Snap onto the nearest 0.70 m border along the axis the beam faces. */
+  /* Snap onto the nearest cell border along the axis the beam faces. */
   function snapToMazeBorder(point, direction) {
     const cell = mazeCellMm / 1000;
-    const limit = 0.35;
+    const limit = cell / 2;
     const border = value => (Math.floor(value / cell) + 0.5) * cell;
     const horizontal = Math.abs(direction?.y || 0) > Math.abs(direction?.x || 0);
     if (horizontal) {

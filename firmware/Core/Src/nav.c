@@ -70,6 +70,24 @@ uint16_t NavLidarCorrectRange(uint16_t reported_mm)
     return (uint16_t)(reported_mm - AMR_LIDAR_RANGE_BIAS_MM);
 }
 
+uint16_t NavLidarAngleDeltaQ6(uint16_t angle_q6, uint16_t centre_q6)
+{
+    const unsigned delta = angle_q6 > centre_q6 ? (unsigned)angle_q6 - centre_q6
+                                                : (unsigned)centre_q6 - angle_q6;
+    const unsigned wrapped = delta > NAV_LIDAR_FULL_TURN_Q6 / 2u ? NAV_LIDAR_FULL_TURN_Q6 - delta : delta;
+    return (uint16_t)wrapped;
+}
+
+void NavLidarStoreCentreSample(uint16_t *range_mm, uint16_t *delta_q6,
+                               uint16_t sample_mm, uint16_t sample_delta_q6)
+{
+    if (*range_mm == 0u || sample_delta_q6 < *delta_q6 ||
+        (sample_delta_q6 == *delta_q6 && sample_mm < *range_mm)) {
+        *range_mm = sample_mm;
+        *delta_q6 = sample_delta_q6;
+    }
+}
+
 static void lidar_mark_hazard(NavLidarGuard *guard, NavLidarZone zone, NavLidarHit hit)
 {
     record_closest(&guard->sweep.hazards[zone], hit);

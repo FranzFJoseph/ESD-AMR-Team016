@@ -1,7 +1,15 @@
 #ifndef AMR_PLAN_H
 #define AMR_PLAN_H
 
+#include "amr_config.h"
 #include "amr_map.h"
+
+/* Driving clearance. The in-place spin circle stays the rear corner plus
+ * margin (189 mm) and is not used for the route. Planning uses the body
+ * half-width alone, so the corridor centre stays inside the footprint.
+ * The route stays on that centreline toward the goal. A blocked axis
+ * steps into the nearest unknown cell before a known detour. */
+#define AMR_PLAN_CLEARANCE_MM AMR_BODY_HALF_WIDTH_MM
 
 typedef enum {
     AMR_PLAN_NONE = 0,
@@ -36,5 +44,8 @@ uint16_t AmrPlanClearPrefix(const AmrMap *map, const NavPose *pose, const NavPat
 /* Check every remaining segment against occupied cells. */
 bool AmrPlanPathClear(const AmrMap *map, const NavPose *pose,
                       const NavPath *path, uint16_t waypoint_index);
+/* Cells the polyline actually enters. Near a wall is not a block. */
+uint16_t AmrPlanOccupiedPrefix(const AmrMap *map, const NavPose *pose, const NavPath *path,
+                               uint16_t waypoint_index);
 
 #endif

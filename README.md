@@ -1,6 +1,6 @@
-# Team016 AMR · v4.0 · Route stability
+# Team016 AMR · v5.0 · Centreline sampling
 
-2026-12-07 snapshot. Check path prefixes and adjust segment tracking and turns.
+2026-12-09 snapshot. Select returns near bin centres and update maze spacing and telemetry.
 
 [STM32 firmware](firmware) · [Build script](firmware/build.ps1) · [PC tools](pc) · [Protocol tests](pc/part2_protocol.test.js)
 

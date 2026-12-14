@@ -109,6 +109,12 @@ void NavLidarResetSweep(NavLidarGuard *guard);
 uint16_t NavLidarBodyAngleQ6(uint16_t raw_q6, uint16_t front_q6);
 /* Remove the measured range offset. A return inside the offset becomes absent. */
 uint16_t NavLidarCorrectRange(uint16_t reported_mm);
+/* Shortest signed distance between two Q6 bearings, in [0, 180°]. */
+uint16_t NavLidarAngleDeltaQ6(uint16_t angle_q6, uint16_t centre_q6);
+/* Keep the return nearest the bin centre. The shortest return in a wide bin
+ * lies on a different ray and pulls an oblique side wall inward. */
+void NavLidarStoreCentreSample(uint16_t *range_mm, uint16_t *delta_q6,
+                               uint16_t sample_mm, uint16_t sample_delta_q6);
 /* Update scan and guard state. Return true when the point is suitable for mapping. */
 /* front_q6 is the Q6 front angle of the chassis, or -1 when uncalibrated. */
 bool NavLidarObserve(NavLidarGuard *guard, uint16_t angle_q6, uint16_t distance_mm,

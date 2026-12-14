@@ -78,12 +78,8 @@ DMA_HandleTypeDef  hdma_uart4_tx;
 #define W_MAX_DPS        120.0f    /* 转向最高角速度（OT2 满量程时） */
 #define W_MIN_DPS        20.0f     /* 转向最低角速度（OT2 拧到 0 时） */
 #define AMR_SCAN_STALE_MS 350u
-#define AMR_STAGE_TIMEOUT_MS 300000u
-#define AMR_PROGRESS_TIMEOUT_MS 45000u
 #define AMR_PLAN_INTERVAL_MS 300u
-#define AMR_NO_ROUTE_MS 5000u
 #define AMR_REPLAN_SETTLE_MS 350u
-#define AMR_REPLAN_TIMEOUT_MS 8000u
 #define AMR_REPLAN_RELAX_MS 1500u
 #define AMR_FRONTIER_MEMORY 16u
 #define AMR_BLOCKED_MEMORY 12u
@@ -810,7 +806,8 @@ static bool lidar_copy_finished_half(LidarChunk_t chunk, uint8_t *out)
 /* ================= 点云：解析 + 经蓝牙上发 =================
    5 字节一个样点：b0 = S/!S/quality，b1 = C+angle[14:8]，b2 = angle[7:0]，
    b3 = dist[7:0]，b4 = dist[15:8]（dist_q2，单位 1/4 mm）。
-   按 5 度一个桶累积成 72 个角度桶，每圈发布整圈快照：
+   按 5 度一个桶累积成 72 个角度桶，每桶保留最靠近中心角的回波。
+   每圈发布整圈快照：
      S <起始角度> <d0> ... <d11>     12 个桶一包，共 6 包
    距离单位 mm，0 表示该角度无回波。ASCII 格式由遥测任务发送。 */
 #define MAP_BINS      72
@@ -818,11 +815,13 @@ static bool lidar_copy_finished_half(LidarChunk_t chunk, uint8_t *out)
 #define MAP_PKT_BINS  12
 
 static const uint8_t MAP_DESC[7] = {0xA5u, 0x5Au, 0x05u, 0x00u, 0x00u, 0x40u, 0x81u};
-static uint16_t map_bin[MAP_BINS];      /* 每个 5 度桶最近的有效回波，单位 mm */
+static uint16_t map_bin[MAP_BINS];      /* 每个 5 度桶中心角附近的回波，单位 mm */
+static uint16_t map_bin_delta[MAP_BINS];
 static uint16_t map_latest[MAP_BINS];
 typedef struct { int x_mm, y_mm, th_cdeg; } ScanAnchor;
 static ScanAnchor map_anchor0, map_anchor1;
 static AmrScan slam_bins;
+static uint16_t slam_bin_delta[AMR_SCAN_BINS];
 static NavPose sweep_start;
 static uint32_t sweep_origin_revision;
 static int16_t sweep_ticks_l, sweep_ticks_r;
@@ -863,6 +862,12 @@ static void uart4_tx_bytes(const uint8_t *bytes, uint16_t size)
 
 static void flush_telemetry(void)
 {
+    /* A busy DMA used to fall through and clear tx_size, so the lines just
+     * queued — including A and M — were thrown away and never sent. */
+    if ((DMA1_Stream4->CR & DMA_SxCR_EN) != 0u) return;
+#if !PART2_ENABLE_MOTORS
+    if ((DMA1_Stream6->CR & DMA_SxCR_EN) != 0u) return;
+#endif
     dma_send(UART4, DMA1_Stream4, ble_dma_payload, 0x3Du);
 #if !PART2_ENABLE_MOTORS
     dma_send(USART2, DMA1_Stream6, usb_dma_payload, 0x3Du << 16u);
@@ -908,6 +913,14 @@ static void map_send_scan(uint32_t origin_revision)
     }
 }
 
+static void clear_scan_bins(void)
+{
+    memset(map_bin, 0, sizeof map_bin);
+    memset(map_bin_delta, 0xFF, sizeof map_bin_delta);
+    memset(&slam_bins, 0, sizeof slam_bins);
+    memset(slam_bin_delta, 0xFF, sizeof slam_bin_delta);
+}
+
 static void reset_lidar_parser(void)
 {
     NavLidarResetSweep(&lidar_guard);
@@ -920,8 +933,7 @@ static void reset_lidar_parser(void)
     map_didx = 0u;
     map_slen = 0u;
     map_complete_revolution = false;
-    memset(map_bin, 0, sizeof map_bin);
-    memset(&slam_bins, 0, sizeof slam_bins);
+    clear_scan_bins();
 }
 
 static void publish_lidar_revolution(uint32_t tick)
@@ -966,8 +978,7 @@ static void publish_lidar_revolution(uint32_t tick)
         __set_PRIMASK(mask);
         ++s_scan_frames;
     }
-    memset(map_bin, 0, sizeof map_bin);
-    memset(&slam_bins, 0, sizeof slam_bins);
+    clear_scan_bins();
     map_complete_revolution = true;
 }
 
@@ -1017,14 +1028,21 @@ static void lidar_parse(const uint8_t *p, uint16_t n, uint32_t tick_ms)
                                                         tick_ms, PART2_LIDAR_FRONT_Q6);
                 if (sync == 1u) publish_lidar_revolution(tick_ms);
                 if (map_usable) {
-                    uint16_t *display_range = &map_bin[ang / (64u * MAP_BIN_DEG)];
-                    if (*display_range == 0u || dmm < *display_range) *display_range = dmm;
+                    /* A side wall is oblique to most rays in a bin. Keeping the
+                     * shortest return and drawing it on the centre ray bows that
+                     * wall inward. Keep the return nearest the centre ray. */
+                    const unsigned display_width = 64u * MAP_BIN_DEG;
+                    const unsigned display_bin = ang / display_width;
+                    const unsigned display_centre = display_bin * display_width + display_width / 2u;
+                    NavLidarStoreCentreSample(&map_bin[display_bin], &map_bin_delta[display_bin], dmm,
+                                              NavLidarAngleDeltaQ6(ang, (uint16_t)display_centre));
                     /* The sensor angle increases clockwise. Match in the robot's CCW frame. */
                     const unsigned angle = NavLidarBodyAngleQ6(ang, PART2_LIDAR_FRONT_Q6);
                     const unsigned bin_width = NAV_LIDAR_FULL_TURN_Q6 / AMR_SCAN_BINS;
                     const unsigned slot = ((angle + bin_width / 2u) / bin_width) % AMR_SCAN_BINS;
-                    uint16_t *range = &slam_bins.distance_mm[slot];
-                    if (*range == 0u || dmm < *range) *range = dmm;
+                    const unsigned slot_centre = (slot * bin_width) % NAV_LIDAR_FULL_TURN_Q6;
+                    NavLidarStoreCentreSample(&slam_bins.distance_mm[slot], &slam_bin_delta[slot], dmm,
+                                              NavLidarAngleDeltaQ6((uint16_t)angle, (uint16_t)slot_centre));
                 }
             }
         }
@@ -1207,7 +1225,12 @@ static bool update_slam(AmrStatus *status)
     const NavPose predicted = NavMapPose(frame.odom, map_transform);
     NavPose matched = predicted;
     if (!AmrMapUpdate(&occupancy, &frame.scan, &matched, frame.moving,
-                      x_travel, y_travel, frame.yaw_travel)) return false;
+                      x_travel, y_travel, frame.yaw_travel)) {
+        /* A turn often rejects the sweep so the walls stay thin. The lidar
+         * is still alive, so this must not look like a lost map. */
+        status->scan_tick = frame.tick;
+        return false;
+    }
     NavTransform correction = map_transform;
     if (occupancy.heading_anchored) {
         correction.x_m += matched.x_m - predicted.x_m;
@@ -1317,15 +1340,13 @@ static void Task_Plan(void *arg)
     AmrPlanBlockedStep blocked[AMR_BLOCKED_MEMORY];
     uint8_t next_row = 0u, leg = AMR_IDLE, frontier_count = 0u, blocked_count = 0u;
     uint32_t deadline = osKernelGetTickCount(), stage_start = deadline;
-    uint32_t last_progress = deadline;
-    NavPose progress_odom = {0};
-    uint32_t next_plan = deadline, no_route_since = deadline, running_sequence = 0u;
+    uint32_t next_plan = deadline, running_sequence = 0u;
     uint32_t replan_since = deadline, settle_until = deadline;
-    bool route_tried = false, prefix_only = false;
+    bool prefix_only = false;
     for (;;) {
         wait_period(&deadline, 25u);
         const uint32_t started = timing_begin(TIME_PLAN);
-        bool new_map = update_slam(&status);
+        (void)update_slam(&status);
         taskENTER_CRITICAL();
         const NavPose odom_at_plan = raw_pose;
         const NavReport control = nav_report;
@@ -1364,7 +1385,7 @@ static void Task_Plan(void *arg)
                 next_row = 0u;
                 running_sequence = 0u;
                 suspended_plan = AMR_PLAN_NONE;
-                ready = new_map = false;
+                ready = false;
                 route = (PathMessage){.command = cmd};
                 (void)queue_path(&route, 'I');
                 continue;
@@ -1387,9 +1408,7 @@ static void Task_Plan(void *arg)
             prefix_only = false;
             status.route = AMR_PLAN_NONE;
             status.reason = AMR_OK;
-            route_tried = false;
-            stage_start = last_progress = next_plan = now;
-            progress_odom = odom_at_plan;
+            stage_start = next_plan = now;
             frontier_count = blocked_count = 0u;
             status.state = cmd.kind == 'S' ? AMR_STOPPED : AMR_IDLE;
             if (cmd.kind == 'A' || cmd.kind == 'H' || cmd.kind == 'G') {
@@ -1425,28 +1444,18 @@ static void Task_Plan(void *arg)
         }
 
         if (mission_active(status.state) && route.command.id == command_id) {
-            if (!ready) {
-                status.reason = AMR_CONTROL_FAULT;
+            /* A corner can go a revolution without a painted scan. That is not
+             * a reason to stop. The route stays until the tracker arrives. */
+            if (!ready && running_sequence != 0u) {
+                /* Keep following the path already sent to the wheels. */
             } else if (status.state == AMR_AT_EXIT) {
                 if (now - stage_start >= 500u && stopped) {
                     status.state = leg = AMR_RETURN;
                     target = home;
-                    stage_start = last_progress = next_plan = now;
-                    progress_odom = odom_at_plan;
-                    route_tried = false;
+                    stage_start = next_plan = now;
                     frontier_count = blocked_count = 0u;
-                } else if (now - stage_start >= AMR_NO_ROUTE_MS) status.reason = AMR_CONTROL_FAULT;
-            } else if (running_sequence != 0u && control.path_sequence == running_sequence) {
-                if (control.state == NAV_RUNNING) {
-                    /* Detours can increase the distance to the goal. Use odometry so ICP jumps
-                       and repeated planning without movement do not extend the timer. */
-                    const float dx = odom_at_plan.x_m - progress_odom.x_m;
-                    const float dy = odom_at_plan.y_m - progress_odom.y_m;
-                    if (dx * dx + dy * dy >= AMR_CELL_M * AMR_CELL_M) {
-                        last_progress = now;
-                        progress_odom = odom_at_plan;
-                    }
                 }
+            } else if (running_sequence != 0u && control.path_sequence == running_sequence) {
                 if (control.state == NAV_DONE) {
                     running_sequence = 0u;
                     next_plan = now + AMR_PLAN_INTERVAL_MS;
@@ -1474,6 +1483,20 @@ static void Task_Plan(void *arg)
                         frontiers[frontier_count++] = route.path.points[route.path.count - 1u];
                     }
                     status.route = AMR_PLAN_NONE;
+                } else if (control.state == NAV_RUNNING && control.index < route.path.count &&
+                           AmrPlanOccupiedPrefix(&occupancy, &start, &route.path, control.index) ==
+                           control.index) {
+                    /* The next step enters a mapped wall. Stop and pick another
+                     * way around it. The mission stays active. */
+                    remember_blocked_step(blocked, &blocked_count, &start, &route.path, control.index);
+                    PathMessage hold = {.command = route.command};
+                    (void)queue_path(&hold, 'I');
+                    status.state = AMR_RECOVERING;
+                    status.reason = AMR_REPLANNING;
+                    status.route = AMR_PLAN_NONE;
+                    running_sequence = 0u;
+                    replan_since = now;
+                    settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
                 } else if (control.state == NAV_LIDAR_STOP &&
                            (control.fault == FAULT_OBSTACLE || control.fault == FAULT_LIDAR_BLIND)) {
                     remember_blocked_step(blocked, &blocked_count, &start, &route.path, control.index);
@@ -1484,48 +1507,16 @@ static void Task_Plan(void *arg)
                     replan_since = now;
                     settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
                 } else if (control.state == NAV_FAULT || control.state == NAV_LIDAR_STOP) {
-                    status.reason = AMR_CONTROL_FAULT;
-                } else if (control.state == NAV_RUNNING && new_map && control.index < route.path.count) {
-                    const uint16_t clear_end = AmrPlanClearPrefix(&occupancy, &start, &route.path,
-                                                                  control.index, false);
-                    if (clear_end < route.path.count) {
-                        const uint16_t observed_end = AmrPlanClearPrefix(&occupancy, &start, &route.path,
-                                                                         control.index, true);
-                        if (observed_end > control.index) {
-                            /* Keep the already observed portion and its tracking state. */
-                            route.path.count = observed_end;
-                            route.trims_sequence = running_sequence;
-                            running_sequence = queue_path(&route, 'P');
-                            route.trims_sequence = 0u;
-                            prefix_only = true;
-                        } else {
-                            /* Current segment cannot be kept. Brake and review it after a fresh scan. */
-                            route.path.count -= control.index;
-                            memmove(route.path.points, route.path.points + control.index,
-                                    route.path.count * sizeof route.path.points[0]);
-                            suspended_plan = (AmrPlanResult)status.route;
-                            PathMessage hold = {.command = route.command};
-                            (void)queue_path(&hold, 'I');
-                            running_sequence = 0u;
-                            status.state = AMR_RECOVERING;
-                            status.reason = AMR_REPLANNING;
-                            status.route = AMR_PLAN_NONE;
-                            replan_since = now;
-                            settle_until = next_plan = now + AMR_REPLAN_SETTLE_MS;
-                        }
-                    }
+                    /* Wheels already stopped for a sensor fault. Keep the mission
+                     * alive and issue the same goal again once the car is still. */
+                    running_sequence = 0u;
+                    status.reason = AMR_REPLANNING;
+                    status.state = AMR_RECOVERING;
+                    next_plan = now + AMR_PLAN_INTERVAL_MS;
                 }
             }
 
             const bool recovering = status.state == AMR_RECOVERING;
-            if ((status.reason == AMR_OK || status.reason == AMR_REPLANNING) &&
-                status.state != AMR_AT_EXIT && status.state != AMR_COMPLETE) {
-                if (now - stage_start >= AMR_STAGE_TIMEOUT_MS || now - last_progress >= AMR_PROGRESS_TIMEOUT_MS) {
-                    status.reason = AMR_TIME_LIMIT;
-                } else if (recovering && now - replan_since >= AMR_REPLAN_TIMEOUT_MS) {
-                    status.reason = AMR_RECOVERY_BLOCKED;
-                }
-            }
             const bool scanned_after_stop = (int32_t)(scan.scan_tick - settle_until) >= 0 &&
                                             (int32_t)(status.scan_tick - settle_until) >= 0;
             if ((status.reason == AMR_OK || status.reason == AMR_REPLANNING) &&
@@ -1550,7 +1541,6 @@ static void Task_Plan(void *arg)
                                               NULL, 0u, &route.path);
                 }
                 if (plan != AMR_PLAN_NONE && route_start_observed(&scan, &start, &route.path)) {
-                    route_tried = false;
                     status.state = leg;
                     status.reason = AMR_OK;
                     status.route = plan;
@@ -1567,10 +1557,8 @@ static void Task_Plan(void *arg)
                     status.reason = AMR_REPLANNING;
                     next_plan = now + AMR_PLAN_INTERVAL_MS;
                 } else {
-                    if (!route_tried) no_route_since = now;
-                    route_tried = true;
+                    /* No route yet. Try again; do not end the mission. */
                     next_plan = now + AMR_PLAN_INTERVAL_MS;
-                    if (!recovering && now - no_route_since >= AMR_NO_ROUTE_MS) status.reason = AMR_NO_ROUTE;
                 }
             }
             if (status.reason != AMR_OK && status.reason != AMR_REPLANNING) {
@@ -1852,14 +1840,6 @@ static void Task_Ctrl(void *arg)
                        !NavLidarDirectionObserved(&scan, motion_measured)) {
                 report.state = NAV_LIDAR_STOP;
                 report.fault = FAULT_LIDAR_BLIND;
-            } else if (autonomous && scan_now - mission.scan_tick > AMR_SCAN_STALE_MS) {
-                report.state = NAV_FAULT;
-                report.fault = FAULT_MAP_STALE;
-            }
-#else
-            if (autonomous && osKernelGetTickCount() - mission.scan_tick > AMR_SCAN_STALE_MS) {
-                report.state = NAV_FAULT;
-                report.fault = FAULT_MAP_STALE;
             }
 #endif
         }
@@ -2033,6 +2013,46 @@ static void transmit_line(const char *line, int length, size_t capacity)
     if (length > 0 && (size_t)length < capacity) uart4_tx_bytes((const uint8_t *)line, (uint16_t)length);
 }
 
+/* A keeps the drive panel alive. M is what unlocks the command buttons.
+ * Both lead the burst so a BLE bridge that keeps only the head still
+ * delivers them. C and O follow on the ticks that are not a full scan. */
+static void transmit_drive_line(const NavReport *report)
+{
+    char line[96];
+    int n = snprintf(line, sizeof line, "A %lu %u %u %u %d %d %d %d\r\n",
+                     (unsigned long)report->command.id, (unsigned)PART2_ENABLE_MOTORS,
+                     (unsigned)report->fault, (unsigned)report->imu_ready,
+                     report->ticks_l, report->ticks_r, report->pwm_l, report->pwm_r);
+    transmit_line(line, n, sizeof line);
+}
+
+static void transmit_motion_status(const NavReport *report, const ControlReport *control,
+                                   const NavLidarStatus *scan)
+{
+    char line[96];
+    int n = snprintf(line, sizeof line, "C %lu %d %d %d %d %d %d %d %u\r\n",
+                 (unsigned long)control->run, control->reference_l, control->reference_r,
+                 control->actual_l, control->actual_r, control->gyro_yaw10,
+                 control->fused_yaw10, control->bias_mdps, (unsigned)control->braking);
+    transmit_line(line, n, sizeof line);
+    const bool fresh = lidar_receiving && NavLidarFresh(scan, osKernelGetTickCount());
+    const NavMotion motion = (NavMotion)report->motion;
+#if AMR_ENABLE_LIDAR_ESTOP
+    const NavLidarHit obstacle = NavLidarHazard(scan, motion == NAV_MOTION_IDLE ? NAV_MOTION_FORWARD : motion);
+    const unsigned blocked = fresh && obstacle.distance_mm != 0u;
+#else
+    const unsigned blocked = 0u;
+#endif
+    n = snprintf(line, sizeof line, "O %u %u %u %u %d %d %u %d\r\n", (unsigned)fresh,
+                 blocked,
+                 fresh ? (unsigned)scan->nearest.distance_mm : 0u,
+                 (unsigned)report->obstacle_stop.distance_mm,
+                 fresh && scan->nearest.distance_mm ? (int)scan->nearest.angle_q6 : -1,
+                 report->obstacle_stop.distance_mm ? (int)report->obstacle_stop.angle_q6 : -1,
+                 (unsigned)motion, (int)PART2_LIDAR_FRONT_Q6);
+    transmit_line(line, n, sizeof line);
+}
+
 static void Task_Tx(void *arg)
 {
     (void)arg;
@@ -2043,6 +2063,11 @@ static void Task_Tx(void *arg)
     for (;;) {
         wait_period(&time, 50u);
         const uint32_t start = timing_begin(TIME_TX);
+        if (tx_size != 0u) {
+            flush_telemetry();
+            timing_end(TIME_TX, start);
+            continue;
+        }
         taskENTER_CRITICAL();
         const MazeOrigin origin = maze_origin;
         const bool same_path_origin = published_path.origin_revision == origin.revision;
@@ -2056,8 +2081,23 @@ static void Task_Tx(void *arg)
         const uint32_t run = same_path_origin ? published_path.command.id : 0u;
         const uint32_t revision = same_path_origin ? published_path.sequence : 0u;
         taskEXIT_CRITICAL();
+        const bool scan_tick = (sequence % 8u) == 7u;
+        transmit_drive_line(&report);
         char line[152];
-        int n = snprintf(line, sizeof line, "J %lu %d %d %d\r\n", (unsigned long)origin.revision,
+        int n;
+        if (sequence % 4u == 0u) {
+            char home[20] = "";
+            transmit_motion_status(&report, &control, &scan);
+            if (mission.home_set) snprintf(home, sizeof home, " %d %d", mission.home_x_mm, mission.home_y_mm);
+            n = snprintf(line, sizeof line, "M %u %u %u %u %d %d %lu %lu %lu %lu %d %d %d%s\r\n",
+                         (unsigned)mission.state, (unsigned)mission.reason, (unsigned)mission.round_trip,
+                         (unsigned)mission.route, mission.exit_x_mm, mission.exit_y_mm,
+                         (unsigned long)mission.exit_ms, (unsigned long)mission.return_ms,
+                         (unsigned long)mission.scans, (unsigned long)mission.matches,
+                         mission.shift_mm, mission.turn_mdeg, mission.residual_mm, home);
+            transmit_line(line, n, sizeof line);
+        }
+        n = snprintf(line, sizeof line, "J %lu %d %d %d\r\n", (unsigned long)origin.revision,
                          origin.revision ? origin.x_cell : -1, origin.revision ? origin.y_cell : -1,
                          origin.revision ? origin.heading_deg : -1);
         transmit_line(line, n, sizeof line);
@@ -2067,43 +2107,6 @@ static void Task_Tx(void *arg)
                      (unsigned)report.state, report.command.a, report.command.b,
                      (unsigned)report.index, (unsigned)report.count);
         transmit_line(line, n, sizeof line);
-        if (sequence % 4u == 0u) {
-            char home[20] = "";
-            if (mission.home_set) snprintf(home, sizeof home, " %d %d", mission.home_x_mm, mission.home_y_mm);
-            n = snprintf(line, sizeof line, "M %u %u %u %u %d %d %lu %lu %lu %lu %d %d %d%s\r\n",
-                         (unsigned)mission.state, (unsigned)mission.reason, (unsigned)mission.round_trip,
-                         (unsigned)mission.route, mission.exit_x_mm, mission.exit_y_mm,
-                         (unsigned long)mission.exit_ms, (unsigned long)mission.return_ms,
-                         (unsigned long)mission.scans, (unsigned long)mission.matches,
-                         mission.shift_mm, mission.turn_mdeg, mission.residual_mm, home);
-            transmit_line(line, n, sizeof line);
-            n = snprintf(line, sizeof line, "A %lu %u %u %u %d %d %d %d\r\n",
-                         (unsigned long)report.command.id, (unsigned)PART2_ENABLE_MOTORS,
-                         (unsigned)report.fault, (unsigned)report.imu_ready,
-                         report.ticks_l, report.ticks_r, report.pwm_l, report.pwm_r);
-            transmit_line(line, n, sizeof line);
-            n = snprintf(line, sizeof line, "C %lu %d %d %d %d %d %d %d %u\r\n",
-                         (unsigned long)control.run, control.reference_l, control.reference_r,
-                         control.actual_l, control.actual_r, control.gyro_yaw10,
-                         control.fused_yaw10, control.bias_mdps, (unsigned)control.braking);
-            transmit_line(line, n, sizeof line);
-            const bool fresh = lidar_receiving && NavLidarFresh(&scan, osKernelGetTickCount());
-            const NavMotion motion = (NavMotion)report.motion;
-#if AMR_ENABLE_LIDAR_ESTOP
-            const NavLidarHit obstacle = NavLidarHazard(&scan, motion == NAV_MOTION_IDLE ? NAV_MOTION_FORWARD : motion);
-            const unsigned blocked = fresh && obstacle.distance_mm != 0u;
-#else
-            const unsigned blocked = 0u;
-#endif
-            n = snprintf(line, sizeof line, "O %u %u %u %u %d %d %u %d\r\n", (unsigned)fresh,
-                         blocked,
-                         fresh ? (unsigned)scan.nearest.distance_mm : 0u,
-                         (unsigned)report.obstacle_stop.distance_mm,
-                         fresh && scan.nearest.distance_mm ? (int)scan.nearest.angle_q6 : -1,
-                         report.obstacle_stop.distance_mm ? (int)report.obstacle_stop.angle_q6 : -1,
-                         (unsigned)motion, (int)PART2_LIDAR_FRONT_Q6);
-            transmit_line(line, n, sizeof line);
-        }
         if (path_run != revision) {
             cursor = 0u;
             path_run = revision;
@@ -2132,8 +2135,8 @@ static void Task_Tx(void *arg)
             transmit_line(line, n, sizeof line);
             stat = (stat + 1u) % TIMING_COUNT;
         }
-        if (sequence % 4u == 3u) map_send_scan(origin.revision);
-        if (sequence % 4u != 3u) {
+        if (scan_tick) map_send_scan(origin.revision);
+        if (!scan_tick) {
             taskENTER_CRITICAL();
             if (maze_origin.revision == origin.revision && grid_version != grid_consumed) {
                 const uint8_t row_number = grid_row_number;

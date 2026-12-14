@@ -84,7 +84,7 @@ test("mission framing retains timing, maze geometry, and path revision", () => {
 test("teacher grid commands use cell centres and origin ACK validates indices and headings", () => {
   assert.equal(originCommand("0", "1", "90"), "ORIGIN 0 1 90\r\n");
   assert.equal(originCommand("4", "4", "270"), "ORIGIN 4 4 270\r\n");
-  assert.equal(mazeExitCommand("2", "3"), "EXIT 1.4 2.1\r\n");
+  assert.equal(mazeExitCommand("2", "3"), "EXIT 1.354 2.031\r\n");
   assert.equal(mazeExitCommand("0", "0"), "EXIT 0 0\r\n");
   assert.equal(mazeExitCommand("4", "4"), "EXIT 2.8 2.8\r\n");
   assert.throws(() => originCommand("0", "1", "45"));
@@ -121,18 +121,18 @@ test("origin edits apply only after board ACK and reset previous map data once p
   assert.equal(run("document.getElementById('btnStart').disabled"), true);
   assert.match(text("dOrigin"), /等待固件确认起点/);
   run("st.pts.push({ x: 0, y: 0 }); st.grid.set('0,0', 5); st.bins[0] = 1000; feedLine('J 1 0 1 90');");
-  assert.match(text("dOrigin"), /板端起点 \(0, 1\) 格 \(0.000, 0.700\) m.*等待新地图扫描/);
+  assert.match(text("dOrigin"), /板端起点 \(0, 1\) 格 \(0.000, 0.677\) m.*等待新地图扫描/);
   assert.equal(run("st.ogm"), null);
   assert.equal(run("st.poseSample"), null);
   assert.equal(run("st.trail.length + st.pts.length + st.grid.size + st.bins[0]"), 0);
-  assert.equal(run("st.pose.y"), .7);
+  assert.equal(run("st.pose.y"), 0.677);
   run("feedLine('P 0 700 900'); feedLine('G 3 -140 70 1 021'); feedLine('J 1 0 1 90');");
   assert.equal(run("st.ogm.rows.size"), 1);
-  run("feedLine('M 0 0 1 0 1400 2100 0 0 1 0 0 0 0 0 700');");
+  run("feedLine('M 0 0 1 0 1354 2031 0 0 1 0 0 0 0 0 677');");
   assert.equal(run("document.getElementById('btnStart').disabled"), true);
-  run("feedLine('M 0 0 1 0 1400 2100 0 0 2 0 0 0 0 0 700');");
+  run("feedLine('M 0 0 1 0 1354 2031 0 0 2 0 0 0 0 0 677');");
   assert.equal(run("document.getElementById('btnStart').disabled"), false);
-  assert.match(text("dMission"), /出口 \(1.400, 2.100\) m · 格 \(2, 3\).*起点 \(0.000, 0.700\) m · 格 \(0, 1\)/);
+  assert.match(text("dMission"), /出口 \(1.354, 2.031\) m · 格 \(2, 3\).*起点 \(0.000, 0.677\) m · 格 \(0, 1\)/);
   assert.doesNotMatch(text("dOrigin"), /等待新地图扫描/);
 
   await run(`document.getElementById('startXCell').value = '3';
@@ -142,7 +142,7 @@ test("origin edits apply only after board ACK and reset previous map data once p
   assert.match(text("dOrigin"), /未收到新起点确认/);
   assert.equal(run("document.getElementById('btnStart').disabled"), true);
   run("feedLine('J 2 3 1 270');");
-  assert.equal(run("st.pose.x"), 2.1);
+  assert.equal(run("st.pose.x"), 2.031);
   assert.equal(run("st.pose.th"), 270);
   assert.equal(run("st.ogm"), null);
   run("feedLine('J 0 -1 -1 -1');");
@@ -255,7 +255,7 @@ test("mission controls transmit the configured command and honor confirmations",
     const recovering = ['btnStart', 'btnGoto', 'btnStop'].map(id => document.getElementById(id).disabled);
     return { writes, prompts, startDisabled, recovering };
   })()`);
-  assert.deepEqual(Array.from(result.writes), ["EXIT 1.4 2.1\r\n", "START\r\n", "HOME\r\n", "MODE\r\n", "STOP\r\n"]);
+  assert.deepEqual(Array.from(result.writes), ["EXIT 1.354 2.031\r\n", "START\r\n", "HOME\r\n", "MODE\r\n", "STOP\r\n"]);
   assert.match(result.prompts[0], /当前.*任务起点/);
   assert.match(result.prompts[2], /返回任务起点 \(-0.350, 0.211\)/);
   assert.equal(result.startDisabled, false);
@@ -521,14 +521,14 @@ test("a hit snaps along the wall the beam is facing", () => {
   const { snapToMazeBorder } = require("./part2_protocol.js");
   const horizontal = snapToMazeBorder({ x: 0.04, y: 1.02 }, { x: 0.1, y: 1 });
   assert.equal(horizontal.x, 0.04);
-  assert.ok(Math.abs(horizontal.y - 1.05) < 1e-9);
+  assert.ok(Math.abs(horizontal.y - 1.0155) < 1e-9);
   const vertical = snapToMazeBorder({ x: 1.20, y: 0.32 }, { x: 1, y: 0.2 });
-  assert.ok(Math.abs(vertical.x - 1.05) < 1e-9);
+  assert.ok(Math.abs(vertical.x - 1.0155) < 1e-9);
   assert.equal(vertical.y, 0.32);
   const crossing = snapToMazeBorder({ x: 1.20, y: 0.32 }, { x: 0.2, y: 1 });
   assert.equal(crossing.x, 1.20);
-  assert.ok(Math.abs(crossing.y - 0.35) < 1e-9);
+  assert.ok(Math.abs(crossing.y - 0.3385) < 1e-9);
   const offset = snapToMazeBorder({ x: 1.30, y: 0.10 }, { x: 1, y: 0 });
-  assert.ok(Math.abs(offset.x - 1.05) < 1e-9);
+  assert.ok(Math.abs(offset.x - 1.0155) < 1e-9);
   assert.equal(offset.y, 0.10);
 });

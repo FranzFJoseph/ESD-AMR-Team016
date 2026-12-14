@@ -48,7 +48,7 @@ try {
     $rtos = 'Middlewares/Third_Party/FreeRTOS/Source'
     $hal = 'Drivers/STM32F4xx_HAL_Driver'
     $arch = @('-mcpu=cortex-m4','-mthumb','-mfpu=fpv4-sp-d16','-mfloat-abi=hard')
-    $flags = $arch + @('-Og','-g3','-ffunction-sections','-fdata-sections',
+    $flags = $arch + @('-Os','-g3','-ffunction-sections','-fdata-sections',
         '-DSTM32F446xx','-DUSE_HAL_DRIVER','-ICore/Inc',
         '-isystem',"$hal/Inc",'-isystem','Drivers/CMSIS/Include',
         '-isystem','Drivers/CMSIS/Device/ST/STM32F4xx/Include',

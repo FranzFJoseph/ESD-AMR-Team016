@@ -122,7 +122,7 @@
   <button id="btnMode" type="button" disabled>切换往返模式</button>
   <button id="btnStop" type="button" disabled>STOP</button>
   <label>手动目标 X（m） <input id="goalX" type="number" min="-3" max="3" step="0.001" value="0.00"></label>
-  <label>Y（m） <input id="goalY" type="number" min="-3" max="3" step="0.001" value="1.40"></label>
+  <label>Y（m） <input id="goalY" type="number" min="-3" max="3" step="0.001" value="1.354"></label>
   <button id="btnGoto" type="button" disabled>手动 GOTO</button>
   <span id="dNav" aria-live="polite">等待导航遥测</span>
   <span id="dCmd" role="status"></span>
@@ -186,12 +186,12 @@
   <span>帧 <b id="vScan">0</b></span>
 </footer>
 <div class="hint">
-  迷宫格坐标从左下格中心 (0,0) 起算，向右为 +X，向上为 +Y，每格 0.7 m。<br>
+  迷宫格坐标从左下格中心 (0,0) 起算，向右为 +X，向上为 +Y，每格 0.677 m。<br>
   滚轮缩放，拖动旋转或平移。点击地图可填写手动 GOTO 的米坐标。<br>
   浅灰为占据，深蓝为已知空闲，绿色为实时点云，橙色为固件规划路径。
 </div>
 
-<script src="part2_protocol.js"></script>
+<script src="part2_protocol.js?v=677"></script>
 <script>
 "use strict";
 
@@ -322,7 +322,7 @@ function drawPolar() {
 
   // 原始角度在屏幕上从右向顺时针增大。
   const sample = st.obstacleStatus;
-  const recentlyReported = sample && performance.now() - st.obstacleAt <= 3000;
+  const recentlyReported = sample && performance.now() - st.obstacleAt <= STATUS_STALE_MS;
   if (recentlyReported) {
     const stopHit = currentObstacleStop()?.run === sample.run && sample.stopMm && sample.stopQ6 >= 0;
     const showNearest = sample.fresh && sample.nearestMm && sample.nearestQ6 >= 0;
@@ -944,6 +944,7 @@ function formatMazePosition(x, y) {
 
 const HEADING_AXIS = { 0: "+X", 90: "+Y", 180: "−X", 270: "−Y" };
 const ORIGIN_TIMEOUT_MS = 3000;
+const STATUS_STALE_MS = 6000;
 
 function updateOriginStatus() {
   const { mazeOrigin: origin, originPending: pending, originError, mission } = st;
@@ -1033,7 +1034,7 @@ function updateNavigation(now = performance.now()) {
   const { run, state, x, y, index, total } = st.nav;
   const protectionStop = state === Part2Protocol.lidarStopState || state === 4;
   const drive = st.driveStatus;
-  const cause = protectionStop && drive?.run === run && now - st.driveAt <= 3000
+  const cause = protectionStop && drive?.run === run && now - st.driveAt <= STATUS_STALE_MS
     ? Part2Protocol.lidarStops[drive.fault] : null;
   const recovering = state === Part2Protocol.lidarStopState && obstacleRecoveryActive(now);
   const recoveryTitle = cause ? cause.title + " · 重新规划" : "重新规划路线";
@@ -1058,7 +1059,7 @@ function updateNavigation(now = performance.now()) {
 
 function currentObstacleStop(now = performance.now()) {
   const status = st.driveStatus;
-  return status?.fault === 8 && now - st.driveAt <= 3000 ? status : null;
+  return status?.fault === 8 && now - st.driveAt <= STATUS_STALE_MS ? status : null;
 }
 
 function formatLidarBearing(rawQ6, frontQ6) {
@@ -1083,7 +1084,7 @@ function updateDriveStatus(now = performance.now()) {
     panel.className = "drive-status";
     return;
   }
-  const fresh = now - st.driveAt <= 3000;
+  const fresh = now - st.driveAt <= STATUS_STALE_MS;
   const imu = now - st.imuAt <= 3000 ? st.imuDiagnostics : null;
   const recovering = fresh && [8, 10].includes(status.fault) &&
                      status.run === st.nav?.run && obstacleRecoveryActive(now);
@@ -1120,7 +1121,7 @@ function updateDriveStatus(now = performance.now()) {
 function matchingControl(now = performance.now()) {
   const control = st.controlStatus;
   const run = st.nav?.run ?? st.driveStatus?.run;
-  return control?.run === run && now - st.controlAt <= 3000 ? control : null;
+  return control?.run === run && now - st.controlAt <= STATUS_STALE_MS ? control : null;
 }
 
 function updateControlStatus(now = performance.now()) {
@@ -1128,7 +1129,7 @@ function updateControlStatus(now = performance.now()) {
   const sample = matchingControl(now);
   if (!sample) {
     element.textContent = !st.controlStatus ? "等待轮速与航向诊断" :
-      now - st.controlAt > 3000 ? "轮速与航向遥测已过期" : "等待本次行驶控制数据";
+      now - st.controlAt > STATUS_STALE_MS ? "轮速与航向遥测已过期" : "等待本次行驶控制数据";
     return;
   }
   const brake = sample.brake ? "主动制动，电桥双输入高电平" : "主动制动未启用";
@@ -1147,7 +1148,7 @@ function updateObstacleStatus(now = performance.now()) {
     element.className = "";
     return;
   }
-  if (now - st.obstacleAt > 3000) {
+  if (now - st.obstacleAt > STATUS_STALE_MS) {
     element.textContent = "LiDAR 测距遥测中断";
     element.className = "warn";
     return;
@@ -1319,7 +1320,7 @@ let connecting = false, sending = false;
 
 function setCommandAvailability() {
   const available = st.connected && btWrite && !sending && !st.sim;
-  const amr = available && st.mission && performance.now() - st.missionAt <= 3000;
+  const amr = available && st.mission && performance.now() - st.missionAt <= STATUS_STALE_MS;
   const missionActive = [1, 2, 3, 7, MISSION_RECOVERING].includes(st.mission?.state);
   const active = missionActive || [1, 5].includes(st.nav?.state);
   const originNotReady = st.mazeOrigin && (!st.mazeOrigin.revision || st.mission?.scans < 2 || st.originError);
@@ -1534,11 +1535,11 @@ function loop() {
       if (st.driveStatus) updateDriveStatus();
       setCommandAvailability();
     }
-    if (st.driveStatus && performance.now() - st.driveAt > 3000 &&
+    if (st.driveStatus && performance.now() - st.driveAt > STATUS_STALE_MS &&
         document.getElementById("dDriveFault").textContent !== "驱动遥测已过期") updateDriveStatus();
-    if (st.obstacleStatus && performance.now() - st.obstacleAt > 3000 &&
+    if (st.obstacleStatus && performance.now() - st.obstacleAt > STATUS_STALE_MS &&
         document.getElementById("dObstacleReadings").textContent !== "LiDAR 测距遥测中断") updateObstacleStatus();
-    if (st.controlStatus && performance.now() - st.controlAt > 3000 &&
+    if (st.controlStatus && performance.now() - st.controlAt > STATUS_STALE_MS &&
         document.getElementById("dControlReadings").textContent !== "轮速与航向遥测已过期") {
       updateControlStatus();
       if (st.driveStatus) updateDriveStatus();

@@ -209,6 +209,23 @@ static void test_anchored_scan_matching_and_turn_deskew(void)
     assert(cell_at(1.05f, 0.0f) == AMR_CELL_FREE);
 }
 
+static void test_pivot_yaw_slip_is_pulled_onto_the_wall(void)
+{
+    AmrMapReset(&map);
+    map.heading_anchored = true;
+    NavPose estimate = {0.05f, 0.04f, NAV_INITIAL_YAW_RAD};
+    AmrScan scan = room_scan(estimate);
+    assert(AmrMapUpdate(&map, &scan, &estimate, false, 0.0f, 0.0f, 0.0f));
+
+    const NavPose actual = {0.05f, 0.04f, NAV_INITIAL_YAW_RAD + 0.20f};
+    scan = room_sweep(actual, (NavPoint){0}, 0.12f);
+    estimate = (NavPose){actual.x_m, actual.y_m, actual.yaw_rad + 0.05f};
+    assert(AmrMapUpdate(&map, &scan, &estimate, true, 0.0f, 0.0f, 0.12f));
+    assert(map.icp_accepted == 1u);
+    assert(fabsf(remainderf(estimate.yaw_rad - actual.yaw_rad, TWO_PI)) < 0.02f);
+    assert(cell_at(1.29f, actual.y_m) == AMR_CELL_OCCUPIED);
+}
+
 int main(void)
 {
     test_rear_tail_return_is_not_mapped();
@@ -220,5 +237,6 @@ int main(void)
     test_icp_preserves_drive_direction();
     test_icp_preserves_turn_direction();
     test_anchored_scan_matching_and_turn_deskew();
+    test_pivot_yaw_slip_is_pulled_onto_the_wall();
     puts("Mapping, ICP and boundary checks passed");
 }

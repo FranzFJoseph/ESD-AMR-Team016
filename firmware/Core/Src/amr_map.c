@@ -23,6 +23,11 @@
 #define ICP_RELIABLE_TURN_RAD 0.035f
 #define ICP_ANCHORED_MAX_SWEEP_TURN_RAD 0.045f
 #define ICP_ANCHORED_MAX_SHIFT_M 0.035f
+/* A pivot paints with odometry yaw. Slip of a few degrees stamps the same
+ * wall into the next cell. Align that sweep, and drop it if it still misses. */
+#define ICP_TURN_YAW_MIN_RAD 0.008f
+#define ICP_TURN_YAW_MAX_RAD 0.16f
+#define ICP_TURN_REJECT_RMS_M 0.04f
 #define BIN_COS 0.99904822158f
 #define BIN_SIN 0.04361938737f
 #define EVIDENCE_MAX 12
@@ -265,11 +270,11 @@ static NavPose icp_increment(IcpSystem system, bool heading_anchored)
     return (NavPose){u0 / d0 - l10 * y - l20 * yaw, y, yaw};
 }
 
-static bool correction_in_bounds(NavPose initial, NavPose estimate)
+static bool correction_in_bounds(NavPose initial, NavPose estimate, float max_yaw)
 {
     const NavPoint shift = {estimate.x_m - initial.x_m, estimate.y_m - initial.y_m};
     return squared_norm(shift) <= ICP_MAX_TRANSLATION_M * ICP_MAX_TRANSLATION_M &&
-           fabsf(estimate.yaw_rad - initial.yaw_rad) <= ICP_MAX_ROTATION_RAD;
+           fabsf(estimate.yaw_rad - initial.yaw_rad) <= max_yaw;
 }
 
 static bool correction_agrees_with_odometry(NavPose previous, NavPose predicted, NavPose corrected)
@@ -289,29 +294,38 @@ static bool correction_agrees_with_odometry(NavPose previous, NavPose predicted,
     return fabsf(odometry_turn) < ICP_RELIABLE_TURN_RAD || odometry_turn * matched_turn >= 0.0f;
 }
 
-static void refine_pose(AmrMap *map, const LocalPoint *points,
-                        unsigned count, unsigned valid_normals, NavPose *pose)
+/* solve_yaw is set for an anchored pivot. The scan is rotated onto the
+ * walls already in the map before those returns are painted. */
+static bool refine_pose(AmrMap *map, const LocalPoint *points,
+                        unsigned count, unsigned valid_normals, NavPose *pose,
+                        bool solve_yaw)
 {
     map->icp_translation_m = 0.0f;
     map->icp_rotation_rad = 0.0f;
     map->icp_residual_m = 0.0f;
     if (valid_normals < ICP_MIN_PAIRS || map->reference_count < ICP_MIN_PAIRS) {
-        return;
+        return false;
     }
+    const bool lock_heading = map->heading_anchored && !solve_yaw;
+    const float max_yaw = solve_yaw && map->heading_anchored ? ICP_TURN_YAW_MAX_RAD
+                                                             : ICP_MAX_ROTATION_RAD;
     const NavPose initial = *pose;
     NavPose estimate = initial;
     IcpSystem system = correspondences(map, points, count, &estimate);
     const unsigned initial_pairs = system.pairs;
     if (initial_pairs < ICP_MIN_PAIRS || 5U * initial_pairs < 2U * valid_normals) {
-        return;
+        return false;
     }
     float mean_error = system.squared_error / (float)initial_pairs;
     for (unsigned i = 0; i < ICP_ITERATIONS; ++i) {
-        const NavPose delta = icp_increment(system, map->heading_anchored);
+        const NavPose delta = icp_increment(system, lock_heading);
         const NavPose next = {estimate.x_m + delta.x_m, estimate.y_m + delta.y_m,
                               estimate.yaw_rad + delta.yaw_rad};
-        if (!correction_in_bounds(initial, next)) {
-            return;
+        if (!correction_in_bounds(initial, next, max_yaw)) {
+            if (solve_yaw && map->heading_anchored) {
+                map->icp_residual_m = 1.0f;
+            }
+            return false;
         }
         const IcpSystem updated = correspondences(map, points, count, &next);
         if (updated.pairs < ICP_MIN_PAIRS || 5U * updated.pairs < 4U * initial_pairs) {
@@ -332,23 +346,33 @@ static void refine_pose(AmrMap *map, const LocalPoint *points,
 
     int x, y;
     map->icp_residual_m = sqrtf(mean_error);
+    const float yaw_delta = estimate.yaw_rad - initial.yaw_rad;
+    if (solve_yaw && map->heading_anchored) {
+        /* The pivot correction is an angle only. Position stays on odometry. */
+        estimate.x_m = initial.x_m;
+        estimate.y_m = initial.y_m;
+        if (fabsf(yaw_delta) < ICP_TURN_YAW_MIN_RAD) {
+            return false;
+        }
+    }
     const NavPoint sensor = NavLidarOrigin(&estimate);
     if (map->icp_residual_m > ICP_MAX_RMS_M ||
         !correction_agrees_with_odometry(map->reference_pose, initial, estimate) ||
         !AmrMapWorldToCell(estimate.x_m, estimate.y_m, &x, &y) ||
         !AmrMapWorldToCell(sensor.x_m, sensor.y_m, &x, &y)) {
-        return;
+        return false;
     }
     const NavPoint shift = {estimate.x_m - initial.x_m, estimate.y_m - initial.y_m};
     map->icp_translation_m = sqrtf(squared_norm(shift));
     if (map->heading_anchored && map->icp_translation_m > ICP_ANCHORED_MAX_SHIFT_M) {
         map->icp_translation_m = 0.0f;
-        return;
+        return false;
     }
-    map->icp_rotation_rad = estimate.yaw_rad - initial.yaw_rad;
+    map->icp_rotation_rad = yaw_delta;
     estimate.yaw_rad = remainderf(estimate.yaw_rad, TWO_PI);
     *pose = estimate;
     ++map->icp_accepted;
+    return true;
 }
 
 static void save_reference(AmrMap *map, const LocalPoint *points,
@@ -491,8 +515,17 @@ bool AmrMapUpdate(AmrMap *map, const AmrScan *scan, NavPose *pose, bool moving,
         return false;
     }
     const unsigned valid_normals = estimate_normals(points, count);
-    if (moving && (!map->heading_anchored || fabsf(yaw_travel_rad) < ICP_ANCHORED_MAX_SWEEP_TURN_RAD)) {
-        refine_pose(map, points, count, valid_normals, pose);
+    const bool turning = fabsf(yaw_travel_rad) >= ICP_ANCHORED_MAX_SWEEP_TURN_RAD;
+    if (moving && map->heading_anchored && turning) {
+        /* Odometry yaw is left unchanged when the sweep already agrees.
+         * A real angle slip is removed here; a sweep that still misses the
+         * walls is not painted, or the same wall grows a cell thicker. */
+        if (!refine_pose(map, points, count, valid_normals, pose, true) &&
+            map->icp_residual_m > ICP_TURN_REJECT_RMS_M) {
+            return false;
+        }
+    } else if (moving) {
+        (void)refine_pose(map, points, count, valid_normals, pose, !map->heading_anchored);
     } else {
         map->icp_translation_m = 0.0f;
         map->icp_rotation_rad = 0.0f;

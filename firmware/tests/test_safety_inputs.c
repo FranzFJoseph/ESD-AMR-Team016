@@ -204,6 +204,36 @@ static void test_lidar_range_bias(void)
     assert(NavLidarCorrectRange(0u) == 0u);
 }
 
+static void test_side_wall_bin_keeps_centre_ray(void)
+{
+    assert(NavLidarAngleDeltaQ6(10u, 0u) == 10u);
+    assert(NavLidarAngleDeltaQ6(0u, 23030u) == 10u);
+    assert(NavLidarAngleDeltaQ6(23030u, 0u) == 10u);
+
+    /* Wall 350 mm to the right. This 5° bin is centred 70° off the wall
+     * normal, so the near edge is about 915 mm and the centre ray is 1023 mm.
+     * Plotting 915 mm on the centre ray would pull the wall in to ~313 mm. */
+    const uint16_t centre_delta = 0u;
+    const uint16_t edge_delta = 160u;
+    uint16_t range = 0u;
+    uint16_t delta = 0xFFFFu;
+    NavLidarStoreCentreSample(&range, &delta, 915u, edge_delta);
+    NavLidarStoreCentreSample(&range, &delta, 1023u, centre_delta);
+    assert(range == 1023u && delta == 0u);
+
+    range = 0u;
+    delta = 0xFFFFu;
+    NavLidarStoreCentreSample(&range, &delta, 1023u, centre_delta);
+    NavLidarStoreCentreSample(&range, &delta, 915u, edge_delta);
+    assert(range == 1023u && delta == 0u);
+
+    range = 0u;
+    delta = 0xFFFFu;
+    NavLidarStoreCentreSample(&range, &delta, 900u, 60u);
+    NavLidarStoreCentreSample(&range, &delta, 700u, 60u);
+    assert(range == 700u && delta == 60u);
+}
+
 static void test_corner_tracking_and_half_turn(void)
 {
     NavTracker tracker = {0};
@@ -242,6 +272,7 @@ static void test_corner_tracking_and_half_turn(void)
 int main(void)
 {
     test_lidar_range_bias();
+    test_side_wall_bin_keeps_centre_ray();
     test_imu_requires_stable_recovery();
     test_lidar_single_obstacle_and_blind_direction();
     test_contact_reported_as_off_axis_return();

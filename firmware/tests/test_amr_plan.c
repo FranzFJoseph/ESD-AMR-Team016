@@ -23,6 +23,19 @@ static NavPose pose_at(int x, int y)
     return (NavPose){center.x_m, center.y_m, NAV_INITIAL_YAW_RAD};
 }
 
+static bool route_is_orthogonal(NavPose start)
+{
+    NavPoint from = {start.x_m, start.y_m};
+    if (path.count == 0u) return false;
+    for (unsigned i = 0; i < path.count; ++i) {
+        const float dx = fabsf(path.points[i].x_m - from.x_m);
+        const float dy = fabsf(path.points[i].y_m - from.y_m);
+        if (dx > 0.04f && dy > 0.04f) return false;
+        from = path.points[i];
+    }
+    return true;
+}
+
 static float route_length(NavPose start)
 {
     NavPoint from = {start.x_m, start.y_m};
@@ -325,7 +338,7 @@ static void run_lidar_maze_round_trip(MazeRaycast cast, NavPoint home, NavPoint 
     uint16_t waypoint = 0;
     bool returning = false;
     AmrPlanResult leg = AMR_PLAN_NONE;
-    const float radius = 0.001f * NavBodyClearanceRadiusMm();
+    const float radius = 0.001f * AMR_PLAN_CLEARANCE_MM;
     for (unsigned cycle = 0; cycle < 800; ++cycle) {
         if (cast == teacher_raycast) assert(teacher_wall_distance(pose) >= radius);
         AmrScan scan;
@@ -442,6 +455,27 @@ static void test_replan_keeps_only_the_observed_clear_prefix(void)
     assert(AmrPlanClearPrefix(&map, &start, &route, 0u, false) == 0u);
 }
 
+static void test_corridor_stays_centred_and_orthogonal(void)
+{
+    AmrMapReset(&map);
+    fill(40, 40, 70, 80, -8);
+    fill(40, 40, 49, 80, 8);
+    fill(59, 40, 70, 80, 8);
+    const NavPose start = pose_at(52, 45);
+    const NavPoint goal = AmrMapCellCenter(52, 75);
+    const float centre = 0.5f * (AmrMapCellCenter(50, 45).x_m + AmrMapCellCenter(58, 45).x_m);
+    assert(AmrPlanRoute(&map, &start, goal, false, NULL, 0, &path) == AMR_PLAN_GOAL);
+    assert(route_is_orthogonal(start));
+    assert(AmrPlanPathClear(&map, &start, &path, 0));
+    assert(path.points[path.count - 1u].x_m == goal.x_m);
+    assert(path.points[path.count - 1u].y_m == goal.y_m);
+    assert(path.count >= 2u);
+    const NavPoint approach = path.points[path.count - 2u];
+    assert(fabsf(approach.y_m - goal.y_m) <= 0.04f);
+    assert(fabsf(approach.x_m - centre) < 0.08f);
+    assert(fabsf(approach.x_m - start.x_m) > 0.10f);
+}
+
 static void test_corridor_replan_joins_forward_without_a_pivot(void)
 {
     AmrMapReset(&map);
@@ -478,6 +512,7 @@ int main(void)
     test_replan_keeps_only_the_observed_clear_prefix();
     test_corridor_replan_joins_forward_without_a_pivot();
     test_long_diagonal_is_not_unreachable();
+    test_corridor_stays_centred_and_orthogonal();
     run_lidar_maze_round_trip(raycast, (NavPoint){0.0f, 0.070f}, (NavPoint){2.80f, 2.80f});
     test_teacher_maze_round_trips();
     puts("AMR planner tests passed");

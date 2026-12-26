@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pc-protocol:
+    name: PC protocol tests (Node.js)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run dashboard protocol tests
+        run: node --test pc/part2_protocol.test.js
+
+  host-tests:
+    name: Firmware host tests (GCC)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firmware
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and run map and OLED host tests
+        run: |
+          flags="-std=c11 -O1 -msse2 -mfpmath=sse -ICore/Inc"
+          gcc $flags tests/test_amr_map.c Core/Src/amr_map.c Core/Src/nav.c -lm -o test_amr_map
+          ./test_amr_map
+          gcc $flags tests/test_amr_oled.c Core/Src/amr_oled.c -lm -o test_amr_oled
+          ./test_amr_oled
+
+  firmware-build:
+    name: Firmware cross-build (Arm GNU Toolchain 12.3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Arm GNU Toolchain 12.3.rel1
+        run: |
+          curl -fsSL -o /tmp/arm-gnu-toolchain.tar.xz \
+            https://developer.arm.com/-/media/Files/downloads/gnu/12.3.rel1/binrel/arm-gnu-toolchain-12.3.rel1-x86_64-arm-none-eabi.tar.xz
+          tar -xJf /tmp/arm-gnu-toolchain.tar.xz -C /tmp
+          toolchain=/tmp/arm-gnu-toolchain-12.3.rel1-x86_64-arm-none-eabi/bin
+          mkdir -p /tmp/arm-bin
+          for tool in gcc objcopy size; do
+            ln -s "$toolchain/arm-none-eabi-$tool" "/tmp/arm-bin/arm-none-eabi-$tool.exe"
+          done
+
+      - name: Build default Bench firmware
+        run: pwsh ./firmware/build.ps1 -ToolchainBin /tmp/arm-bin

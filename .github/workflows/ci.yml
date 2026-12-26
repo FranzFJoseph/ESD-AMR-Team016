@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -49,6 +49,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/arm-gnu-toolchain.tar.xz \
             https://developer.arm.com/-/media/Files/downloads/gnu/12.3.rel1/binrel/arm-gnu-toolchain-12.3.rel1-x86_64-arm-none-eabi.tar.xz
+          echo '12a2815644318ebcceaf84beabb665d0924b6e79e21048452c5331a56332b309  /tmp/arm-gnu-toolchain.tar.xz' | sha256sum -c -
           tar -xJf /tmp/arm-gnu-toolchain.tar.xz -C /tmp
           toolchain=/tmp/arm-gnu-toolchain-12.3.rel1-x86_64-arm-none-eabi/bin
           mkdir -p /tmp/arm-bin
